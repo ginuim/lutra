@@ -75,6 +75,19 @@ impl LutraEngine {
         )
     }
 
+    /// Create an engine backed by a compiled binary `.ltrd` dictionary file.
+    pub fn from_binary_dict(path: &std::path::Path) -> Result<Self, crate::dict::DictError> {
+        let dict = Dictionary::load_binary_file(path)?;
+        Ok(Self::with_components(
+            dict,
+            Box::new(CompositeReranker::default_offline()),
+        ))
+    }
+
+    pub fn dict_entry_count(&self) -> usize {
+        self.dict.entry_count()
+    }
+
     pub fn with_components(dict: Dictionary, reranker: Box<dyn Reranker>) -> Self {
         Self {
             dict,

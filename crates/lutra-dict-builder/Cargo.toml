@@ -1,0 +1,9 @@
+[package]
+name = "lutra-dict-builder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offline dictionary compiler converting Rime .dict.yaml / TSV lexicons into compact .ltrd binary"
+
+[dependencies]
+lutra-core = { path = "../lutra-core" }

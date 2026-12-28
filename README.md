@@ -34,6 +34,30 @@
 - `crates/lutra-daemon`：M2 Windows 64 位后台守护进程与候选悬浮窗。
 - `crates/lutra-tsf`：M2 Windows 64 位 TSF COM DLL（含 `IMMERSIVESUPPORT` 与 `SYSTRAYSUPPORT` 注册）。
 
+## 接入开源大词库（雾凇拼音 `rime-ice`）
+
+仓库内置精简演示词表以便零外部文件直接单测；日用推荐编译开源的 **雾凇拼音（`rime-ice`）** 词库（约 55 万词条）为单个紧凑的二进制 `data/lutra.ltrd`（启动加载 < 100ms，运行时 100% 离线）：
+
+```bash
+# macOS / Linux（仅构建阶段下载词表，运行时零联网）
+./scripts/build-rime-ice-dict.sh
+
+# Windows PowerShell
+.\scripts\build-rime-ice-dict.ps1
+```
+
+也可以用 `lutra-dict-builder` 叠加企业/金融专属 TSV 词表并提高权重：
+
+```bash
+cargo run --release -p lutra-dict-builder -- \
+  --output data/lutra.ltrd \
+  --rime data/rime-ice/8105.dict.yaml \
+  --rime data/rime-ice/base.dict.yaml \
+  --weight 2.5 --tsv path/to/finance_terms.tsv
+```
+
+`lutra-cli` 和 `lutra-daemon` 启动时会自动加载同级目录或 `data/lutra.ltrd`（也可通过 `--dict` 或 `LUTRA_DICT_PATH` 指定）。
+
 ## 快速体验（M1 离线引擎与延迟压测）
 
 在 macOS / Linux / Windows 均可直接运行：

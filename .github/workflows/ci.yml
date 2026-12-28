@@ -36,3 +36,4 @@ jobs:
             target/release/lutra_tsf.dll
             target/release/lutra-daemon.exe
             target/release/lutra-cli.exe
+            target/release/lutra-dict-builder.exe

@@ -35,12 +35,48 @@ struct DaemonState {
 
 impl DaemonState {
     fn new() -> Self {
+        let engine = load_daemon_engine();
+        tracing::info!(
+            "Engine ready with {} dictionary entries",
+            engine.dict_entry_count()
+        );
         Self {
-            engine: LutraEngine::new(),
+            engine,
             active_session: None,
             sensitive_sessions: HashMap::new(),
         }
     }
+}
+
+fn load_daemon_engine() -> LutraEngine {
+    let mut candidates = Vec::new();
+    if let Ok(env_path) = std::env::var("LUTRA_DICT_PATH") {
+        candidates.push(std::path::PathBuf::from(env_path));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("lutra.ltrd"));
+            candidates.push(dir.join("data").join("lutra.ltrd"));
+        }
+    }
+    candidates.push(std::path::PathBuf::from("data/lutra.ltrd"));
+
+    for path in candidates {
+        if path.exists() {
+            match LutraEngine::from_binary_dict(&path) {
+                Ok(engine) => {
+                    tracing::info!("Loaded external binary dictionary: {}", path.display());
+                    return engine;
+                }
+                Err(err) => {
+                    tracing::warn!("Failed to load {}: {err}", path.display());
+                }
+            }
+        }
+    }
+
+    tracing::info!("No external lutra.ltrd found; falling back to built-in starter dictionary.");
+    LutraEngine::new()
 }
 
 struct PipeHandle(HANDLE);

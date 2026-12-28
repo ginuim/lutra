@@ -4,6 +4,7 @@ members = [
     "crates/lutra-protocol",
     "crates/lutra-core",
     "crates/lutra-cli",
+    "crates/lutra-dict-builder",
     "crates/lutra-daemon",
     "crates/lutra-tsf",
 ]

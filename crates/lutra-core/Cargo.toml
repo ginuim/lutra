@@ -11,6 +11,7 @@ onnx = ["dep:ort"]
 
 [dependencies]
 lutra-protocol = { path = "../lutra-protocol" }
+bincode.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

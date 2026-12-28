@@ -11,3 +11,5 @@ Cargo.lock
 .vscode/
 *.onnx
 *.bin
+*.ltrd
+/data/rime-ice/
