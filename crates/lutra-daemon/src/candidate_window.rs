@@ -29,12 +29,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowRect, PostMessageW,
-    RegisterClassExW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MA_NOACTIVATE, MSG, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowRect, LoadCursorW,
+    PostMessageW, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    MA_NOACTIVATE, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, WM_APP, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEACTIVATE,
+    WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 const WM_LUTRA_REFRESH: u32 = WM_APP + 1;
@@ -227,6 +228,8 @@ fn run_ui_thread(
             Err(_) => return,
         };
 
+        let arrow_cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+
         // 1. Register & create candidate popup window.
         let popup_class = w!("LutraCandidateWindowClass");
         let wc_popup = WNDCLASSEXW {
@@ -234,6 +237,7 @@ fn run_ui_thread(
             style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
             lpfnWndProc: Some(popup_wnd_proc),
             hInstance: hinstance.into(),
+            hCursor: arrow_cursor,
             lpszClassName: popup_class,
             ..Default::default()
         };
@@ -272,6 +276,7 @@ fn run_ui_thread(
             style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
             lpfnWndProc: Some(bar_wnd_proc),
             hInstance: hinstance.into(),
+            hCursor: arrow_cursor,
             lpszClassName: bar_class,
             ..Default::default()
         };
@@ -507,6 +512,31 @@ unsafe extern "system" fn popup_wnd_proc(
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR => {
+            let mut pt = POINT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let lx = pt.x - wr.left;
+            let ly = pt.y - wr.top;
+            let over_toggle = UI_MODEL.with(|cell| {
+                cell.borrow().as_ref().and_then(|arc| {
+                    arc.lock().ok().map(|m| {
+                        let r = m.popup_toggle_rect;
+                        lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom
+                    })
+                })
+            });
+            let cursor_id = if over_toggle == Some(true) {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+            if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                SetCursor(cur);
+            }
+            LRESULT(1)
+        }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -839,6 +869,24 @@ unsafe extern "system" fn bar_wnd_proc(
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR => {
+            let mut pt = POINT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let lx = pt.x - wr.left;
+            let cursor_id = if (BAR_TOGGLE_LEFT..=BAR_TOGGLE_RIGHT).contains(&lx)
+                || lx >= BAR_CLOSE_LEFT
+            {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+            if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                SetCursor(cur);
+            }
+            LRESULT(1)
+        }
         WM_LUTRA_STATUS_REFRESH => {
             let show = UI_MODEL.with(|cell| {
                 cell.borrow()
