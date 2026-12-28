@@ -27,9 +27,9 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
     ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
-    DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
-    HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
-    TRANSPARENT,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
+    FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -84,7 +84,7 @@ const PAD_X: f32 = 12.0;
 const PILL_PAD_X: f32 = 9.0;
 const ITEM_GAP: f32 = 6.0;
 const MIN_WIN_WIDTH: f32 = 176.0;
-const MAX_WIN_WIDTH: f32 = 640.0;
+const MAX_WIN_WIDTH: f32 = 740.0;
 
 // Logical (96-DPI) metrics for the full-capsule floating status bar.
 const BAR_CARD_W: f32 = 192.0;
@@ -937,6 +937,62 @@ unsafe extern "system" fn popup_wnd_proc(
     }
 }
 
+/// Shrink the widest slots proportionally (water-filling) when total width
+/// exceeds `budget`, guaranteeing `sum(widths) + gaps <= budget`.
+fn fit_widths_to_budget(widths: &mut [i32], budget: i32, gap: i32, min_w: i32) {
+    let n = widths.len();
+    if n == 0 || budget <= 0 {
+        return;
+    }
+    let total_gap = (n.saturating_sub(1) as i32) * gap;
+    let max_items = (budget - total_gap).max(n as i32);
+    let sum: i32 = widths.iter().sum();
+    if sum <= max_items {
+        return;
+    }
+    let floor_w = min_w.min(max_items / n as i32).max(1);
+    let mut excess = sum - max_items;
+    while excess > 0 {
+        let slack_total: i64 = widths.iter().map(|&w| (w - floor_w).max(0) as i64).sum();
+        if slack_total <= 0 {
+            break;
+        }
+        let mut reduced = 0i32;
+        for w in widths.iter_mut() {
+            let slack = (*w - floor_w).max(0);
+            if slack > 0 && excess > 0 {
+                let cut = (((slack as i64 * excess as i64) + slack_total - 1) / slack_total)
+                    .min(slack as i64)
+                    .min(excess as i64) as i32;
+                *w -= cut;
+                excess -= cut;
+                reduced += cut;
+            }
+        }
+        if reduced == 0 {
+            break;
+        }
+    }
+}
+
+/// Trim long preedit from the left with a leading `…` so the latest typed pinyin stays visible.
+unsafe fn fit_preedit_tail(hdc: HDC, preedit: &str, max_w: i32) -> String {
+    if preedit.is_empty() || max_w <= 0 || measure_text_width(hdc, preedit) <= max_w {
+        return preedit.to_string();
+    }
+    let chars: Vec<char> = preedit.chars().collect();
+    for start in 1..chars.len() {
+        let mut s = String::from("…");
+        for &c in &chars[start..] {
+            s.push(c);
+        }
+        if measure_text_width(hdc, &s) <= max_w {
+            return s;
+        }
+    }
+    format!("…{}", chars.last().copied().unwrap_or(' '))
+}
+
 unsafe fn compute_popup_card_size(hwnd: HWND, state: &CandidateState, scale: f32) -> (i32, i32) {
     let hdc = GetDC(hwnd);
     if hdc.is_invalid() {
@@ -976,14 +1032,12 @@ unsafe fn compute_popup_card_size(hwnd: HWND, state: &CandidateState, scale: f32
             let col = i % GRID_COLS;
             let is_active = i == state.highlighted_index;
             SelectObject(hdc, if is_active { font_cand_bold } else { font_cand });
-            let idx_str = if i < 5 {
-                format!("{}.", i + 1)
-            } else {
-                String::new()
-            };
+            // Always reserve space for the column's 1..5 index label so columns never jump
+            // when the active row moves up/down.
+            let idx_str = format!("{}.", col + 1);
             let w = pill_pad_x
                 + measure_text_width(hdc, &idx_str)
-                + if idx_str.is_empty() { 0 } else { idx_gap }
+                + idx_gap
                 + measure_text_width(hdc, &c.text)
                 + pill_pad_x;
             col_w[col] = col_w[col].max(w);
@@ -1280,7 +1334,7 @@ unsafe fn refresh_popup(hwnd: HWND, reposition: bool) {
         right_edge = prev_rc.left - spx(4.0, scale);
     }
 
-    // 3. Pinyin preedit text.
+    // 3. Pinyin preedit text (left-trimmed with `…` if wider than header space).
     let pre_left = card_rc.left + pad_x + spx(25.0, scale);
     let pre_rc = RECT {
         left: pre_left,
@@ -1288,14 +1342,17 @@ unsafe fn refresh_popup(hwnd: HWND, reposition: bool) {
         right: right_edge.max(pre_left + 10),
         bottom: header_y - spx(1.0, scale),
     };
+    let old_pre_f = SelectObject(mask.hdc, font_pre);
+    let fitted_preedit = fit_preedit_tail(mask.hdc, &state.preedit, pre_rc.right - pre_rc.left);
+    SelectObject(mask.hdc, old_pre_f);
     draw_aa_text(
         &mut canvas,
         &mask,
-        &state.preedit,
+        &fitted_preedit,
         pre_rc,
         font_pre,
         theme::PREEDIT_TEXT,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
     // 4. Candidates (compact rounded row OR aligned 4×5 expanded grid).
@@ -1306,28 +1363,29 @@ unsafe fn refresh_popup(hwnd: HWND, reposition: bool) {
     let row_gap = spx(ROW_GAP, scale);
     let row_start_y = header_y + spx(ROW_TOP_GAP, scale);
     let cand_pill_r = 10.0 * scale;
+    let avail_w = (card_rc.right - pad_x) - (card_rc.left + pad_x);
+    let min_item_w = spx(46.0, scale);
 
     let mut next_item_rects: Vec<(RECT, usize)> = Vec::new();
     let old_meas = SelectObject(mask.hdc, font_cand);
 
     if state.expanded {
+        let active_row = state.highlighted_index / GRID_COLS;
         let mut col_w = [0i32; GRID_COLS];
         for (i, c) in state.candidates.iter().enumerate() {
             let col = i % GRID_COLS;
             let is_active = i == state.highlighted_index;
             SelectObject(mask.hdc, if is_active { font_cand_bold } else { font_cand });
-            let idx_str = if i < 5 {
-                format!("{}.", i + 1)
-            } else {
-                String::new()
-            };
+            let idx_str = format!("{}.", col + 1);
             let iw = pill_pad_x
                 + measure_text_width(mask.hdc, &idx_str)
-                + if idx_str.is_empty() { 0 } else { idx_gap }
+                + idx_gap
                 + measure_text_width(mask.hdc, &c.text)
                 + pill_pad_x;
             col_w[col] = col_w[col].max(iw);
         }
+        let used_cols = state.candidates.len().min(GRID_COLS);
+        fit_widths_to_budget(&mut col_w[..used_cols], avail_w, item_gap, min_item_w);
 
         let mut col_x = [card_rc.left + pad_x; GRID_COLS];
         for c in 1..GRID_COLS {
@@ -1342,7 +1400,7 @@ unsafe fn refresh_popup(hwnd: HWND, reposition: bool) {
             let item_rc = RECT {
                 left: item_left,
                 top: item_top,
-                right: item_left + col_w[col],
+                right: (item_left + col_w[col]).min(card_rc.right - pad_x),
                 bottom: item_top + row_h,
             };
             next_item_rects.push((item_rc, i));
@@ -1356,7 +1414,7 @@ unsafe fn refresh_popup(hwnd: HWND, reposition: bool) {
                 cand_pill_r,
                 is_active,
                 is_hovered,
-                if i < 5 { Some(i + 1) } else { None },
+                if row == active_row { Some(col + 1) } else { None },
                 &c.text,
                 if is_active { font_cand_bold } else { font_cand },
                 pill_pad_x,
@@ -1365,21 +1423,29 @@ unsafe fn refresh_popup(hwnd: HWND, reposition: bool) {
             );
         }
     } else {
-        let mut cursor_x = card_rc.left + pad_x;
+        let mut item_widths: Vec<i32> = Vec::with_capacity(state.candidates.len());
         for (i, c) in state.candidates.iter().enumerate() {
             let is_active = i == state.highlighted_index;
-            let is_hovered = hover == Some(UiAction::SelectCandidate(i));
             let font = if is_active { font_cand_bold } else { font_cand };
             SelectObject(mask.hdc, font);
 
             let idx_str = format!("{}.", i + 1);
             let idx_w = measure_text_width(mask.hdc, &idx_str);
             let txt_w = measure_text_width(mask.hdc, &c.text);
-            let item_w = pill_pad_x + idx_w + idx_gap + txt_w + pill_pad_x;
+            item_widths.push(pill_pad_x + idx_w + idx_gap + txt_w + pill_pad_x);
+        }
+        fit_widths_to_budget(&mut item_widths, avail_w, item_gap, min_item_w);
+
+        let mut cursor_x = card_rc.left + pad_x;
+        for (i, c) in state.candidates.iter().enumerate() {
+            let is_active = i == state.highlighted_index;
+            let is_hovered = hover == Some(UiAction::SelectCandidate(i));
+            let font = if is_active { font_cand_bold } else { font_cand };
+            let item_w = item_widths[i];
             let item_rc = RECT {
                 left: cursor_x,
                 top: row_start_y,
-                right: cursor_x + item_w,
+                right: (cursor_x + item_w).min(card_rc.right - pad_x),
                 bottom: row_start_y + row_h,
             };
             next_item_rects.push((item_rc, i));
@@ -1510,7 +1576,7 @@ unsafe fn draw_candidate_pill(
     let txt_rc = RECT {
         left: text_left,
         top: item_rc.top,
-        right: item_rc.right - pill_pad_x + 2,
+        right: (item_rc.right - pill_pad_x).max(text_left),
         bottom: item_rc.bottom,
     };
     draw_aa_text(
@@ -1524,7 +1590,7 @@ unsafe fn draw_candidate_pill(
         } else {
             theme::TEXT_NORMAL
         },
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 }
 

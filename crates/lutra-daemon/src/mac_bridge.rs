@@ -94,6 +94,16 @@ pub fn run_stdio_bridge() -> io::Result<()> {
                 engine.set_chinese_mode(next);
                 write_state(&mut out, true, next, None, &CandidateState::default())?;
             }
+            "SHIFT_TAP" => {
+                let outcome = engine.handle_shift_tap();
+                write_state(
+                    &mut out,
+                    outcome.handled,
+                    engine.is_chinese_mode(),
+                    outcome.commit.as_deref(),
+                    &outcome.candidate_state,
+                )?;
+            }
             "TOGGLE_EXPAND" => {
                 let outcome = engine.toggle_expanded();
                 write_state(

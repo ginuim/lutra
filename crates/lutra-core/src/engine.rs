@@ -163,6 +163,22 @@ impl LutraEngine {
         self.expanded = false;
     }
 
+    /// Handle a solo `Shift` key tap (pressed and released without any chorded key):
+    /// - While composing: commit the raw ASCII input verbatim and switch to English mode.
+    /// - While idle: toggle between Chinese (`中`) and English (`En`) mode.
+    pub fn handle_shift_tap(&mut self) -> KeyOutcome {
+        if self.is_composing() {
+            let raw = std::mem::take(&mut self.raw_input);
+            self.reset();
+            self.chinese_mode = false;
+            self.outcome(true, Some(raw))
+        } else {
+            let next = !self.chinese_mode;
+            self.set_chinese_mode(next);
+            self.outcome(true, None)
+        }
+    }
+
     /// Toggle expanded multi-row candidate grid while composing.
     pub fn toggle_expanded(&mut self) -> KeyOutcome {
         if self.is_composing() && !self.candidates.is_empty() {
@@ -263,9 +279,18 @@ impl LutraEngine {
             }
 
             if self.is_composing() && ('1'..='5').contains(&ch) {
-                let idx = (ch as usize) - ('1' as usize);
-                let commit = self.select_in_page(idx);
-                return self.outcome(true, commit);
+                let col = (ch as usize) - ('1' as usize);
+                let row_start = if self.expanded {
+                    (self.highlighted_in_page / PAGE_SIZE) * PAGE_SIZE
+                } else {
+                    0
+                };
+                let idx = row_start + col;
+                if idx < self.current_page_len() {
+                    let commit = self.select_in_page(idx);
+                    return self.outcome(true, commit);
+                }
+                return self.outcome(true, None);
             }
 
             if self.is_composing() && ch == '-' {
@@ -874,5 +899,56 @@ mod tests {
         assert_eq!(out.commit.as_deref(), Some(expected_word.as_str()));
         assert!(engine.is_composing(), "remaining pinyin should stay active");
         assert_eq!(engine.raw_input, "xian");
+    }
+
+    #[test]
+    fn expanded_digit_selection_follows_highlighted_row() {
+        let mut engine = LutraEngine::new();
+        let mods = Modifiers::default();
+
+        for ch in "zhongguorenmin".chars() {
+            engine.process_key(0, Some(ch), mods);
+        }
+        assert!(engine.candidates.len() >= PAGE_SIZE + 3);
+
+        // Expand into 4x5 grid and move highlight down to row 1 (index 5).
+        engine.process_key(vk::DOWN, None, mods);
+        assert!(engine.expanded);
+        engine.process_key(vk::DOWN, None, mods);
+        assert_eq!(engine.highlighted_in_page, PAGE_SIZE);
+
+        let expected = engine.candidates[PAGE_SIZE + 2].text.clone();
+        // Pressing '3' on row 1 must select row 1 col 2 (index 7), not row 0 col 2 (index 2).
+        let out = engine.process_key(0, Some('3'), mods);
+        assert!(out.handled);
+        assert_eq!(out.commit.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn shift_tap_commits_raw_while_composing_and_toggles_when_idle() {
+        let mut engine = LutraEngine::new();
+        let mods = Modifiers::default();
+
+        assert!(engine.is_chinese_mode());
+        for ch in "hello".chars() {
+            engine.process_key(0, Some(ch), mods);
+        }
+        assert!(engine.is_composing());
+
+        // Solo Shift while composing commits raw ASCII verbatim and switches to English mode.
+        let out = engine.handle_shift_tap();
+        assert!(out.handled);
+        assert_eq!(out.commit.as_deref(), Some("hello"));
+        assert!(!engine.is_composing());
+        assert!(!engine.is_chinese_mode());
+
+        // Solo Shift while idle toggles English -> Chinese -> English.
+        let back_cn = engine.handle_shift_tap();
+        assert!(back_cn.commit.is_none());
+        assert!(engine.is_chinese_mode());
+
+        let to_en = engine.handle_shift_tap();
+        assert!(to_en.commit.is_none());
+        assert!(!engine.is_chinese_mode());
     }
 }

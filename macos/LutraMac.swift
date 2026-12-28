@@ -107,6 +107,7 @@ final class LutraBridge {
     }
 
     func toggleMode() -> EngineState { query("TOGGLE_MODE\n") }
+    func shiftTap() -> EngineState { query("SHIFT_TAP\n") }
     func toggleExpand() -> EngineState { query("TOGGLE_EXPAND\n") }
     func prevPage() -> EngineState { query("PREV_PAGE\n") }
     func nextPage() -> EngineState { query("NEXT_PAGE\n") }
@@ -331,9 +332,47 @@ final class CandidateView: NSView {
     static let rowTopGap: CGFloat = 5
     static let bottomPad: CGFloat = 7
     static let minW: CGFloat = 188
-    static let maxW: CGFloat = 660
+    static let maxW: CGFloat = 740
 
     override var isFlipped: Bool { true }
+
+    private func fitWidths(_ widths: inout [CGFloat], budget: CGFloat, gap: CGFloat, minW: CGFloat) {
+        let n = widths.count
+        guard n > 0, budget > 0 else { return }
+        let totalGap = CGFloat(max(0, n - 1)) * gap
+        let maxItems = max(CGFloat(n), budget - totalGap)
+        let sum = widths.reduce(0, +)
+        guard sum > maxItems else { return }
+        let floorW = max(1, min(minW, maxItems / CGFloat(n)))
+        var excess = sum - maxItems
+        for _ in 0..<8 where excess > 0.5 {
+            let slackTotal = widths.reduce(CGFloat(0)) { $0 + max(0, $1 - floorW) }
+            guard slackTotal > 0 else { break }
+            for i in 0..<n where excess > 0 {
+                let slack = max(0, widths[i] - floorW)
+                if slack > 0 {
+                    let cut = min(slack, min(excess, (slack / slackTotal) * excess))
+                    widths[i] -= cut
+                    excess -= cut
+                }
+            }
+        }
+    }
+
+    private func fitPreeditTail(_ text: String, font: NSFont, maxW: CGFloat) -> String {
+        guard !text.isEmpty, maxW > 0 else { return text }
+        if (text as NSString).size(withAttributes: [.font: font]).width <= maxW {
+            return text
+        }
+        let chars = Array(text)
+        for start in 1..<chars.count {
+            let candidate = "…" + String(chars[start...])
+            if (candidate as NSString).size(withAttributes: [.font: font]).width <= maxW {
+                return candidate
+            }
+        }
+        return "…" + (chars.last.map(String.init) ?? "")
+    }
 
     func measureCardSize() -> NSSize {
         let preFont = NSFont.systemFont(ofSize: 13, weight: .medium)
@@ -354,8 +393,8 @@ final class CandidateView: NSView {
             for (i, text) in state.candidates.enumerated() {
                 let col = i % Self.gridCols
                 let font = (i == state.highlightedIndex) ? candBold : candFont
-                let idxStr = i < 5 ? "\(i + 1)." : ""
-                let idxW = idxStr.isEmpty ? 0 : (idxStr as NSString).size(withAttributes: [.font: font]).width + Self.idxGap
+                let idxStr = "\(col + 1)."
+                let idxW = (idxStr as NSString).size(withAttributes: [.font: font]).width + Self.idxGap
                 let txtW = (text as NSString).size(withAttributes: [.font: font]).width
                 colW[col] = max(colW[col], Self.pillPadX + idxW + txtW + Self.pillPadX)
             }
@@ -491,15 +530,21 @@ final class CandidateView: NSView {
             nextRect = .zero
         }
 
-        // Preedit
-        let preAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 13, weight: .medium),
-            .foregroundColor: Theme.preeditText,
-        ]
-        let preStr = NSAttributedString(string: state.preedit, attributes: preAttrs)
-        let preSz = preStr.size()
+        // Preedit (left-trimmed with `…` if wider than available header space)
+        let preFont = NSFont.systemFont(ofSize: 13, weight: .medium)
         let preX = badgeRect.maxX + 8
-        preStr.draw(at: NSPoint(x: preX, y: (Self.headerH - preSz.height) * 0.5))
+        let preMaxW = max(20, cursorX - preX)
+        let fittedPre = fitPreeditTail(state.preedit, font: preFont, maxW: preMaxW)
+        let prePara = NSMutableParagraphStyle()
+        prePara.lineBreakMode = .byTruncatingTail
+        let preAttrs: [NSAttributedString.Key: Any] = [
+            .font: preFont,
+            .foregroundColor: Theme.preeditText,
+            .paragraphStyle: prePara,
+        ]
+        let preStr = NSAttributedString(string: fittedPre, attributes: preAttrs)
+        let preSz = preStr.size()
+        preStr.draw(in: NSRect(x: preX, y: (Self.headerH - preSz.height) * 0.5, width: preMaxW, height: preSz.height + 2))
 
         // Candidates
         itemRects.removeAll(keepingCapacity: true)
@@ -507,16 +552,25 @@ final class CandidateView: NSView {
         let candBold = NSFont.systemFont(ofSize: 15, weight: .semibold)
         let rowStartY = Self.headerH + Self.rowTopGap
         let pillRadius: CGFloat = 9
+        let availW = card.width - Self.padX * 2
+        let minItemW: CGFloat = 46
 
         if state.expanded {
+            let activeRow = state.highlightedIndex / Self.gridCols
             var colW = [CGFloat](repeating: 0, count: Self.gridCols)
             for (i, text) in state.candidates.enumerated() {
                 let col = i % Self.gridCols
                 let font = (i == state.highlightedIndex) ? candBold : candFont
-                let idxStr = i < 5 ? "\(i + 1)." : ""
-                let idxW = idxStr.isEmpty ? 0 : (idxStr as NSString).size(withAttributes: [.font: font]).width + Self.idxGap
+                let idxStr = "\(col + 1)."
+                let idxW = (idxStr as NSString).size(withAttributes: [.font: font]).width + Self.idxGap
                 let txtW = (text as NSString).size(withAttributes: [.font: font]).width
                 colW[col] = max(colW[col], Self.pillPadX + idxW + txtW + Self.pillPadX)
+            }
+            let usedCols = min(Self.gridCols, state.candidates.count)
+            if usedCols > 0 {
+                var slice = Array(colW[0..<usedCols])
+                fitWidths(&slice, budget: availW, gap: Self.itemGap, minW: minItemW)
+                for c in 0..<usedCols { colW[c] = slice[c] }
             }
             var colX = [CGFloat](repeating: Self.padX, count: Self.gridCols)
             for c in 1..<Self.gridCols {
@@ -525,28 +579,37 @@ final class CandidateView: NSView {
             for (i, text) in state.candidates.enumerated() {
                 let row = i / Self.gridCols
                 let col = i % Self.gridCols
-                let r = NSRect(x: colX[col], y: rowStartY + CGFloat(row) * (Self.rowH + Self.rowGap), width: colW[col], height: Self.rowH)
+                let r = NSRect(x: colX[col], y: rowStartY + CGFloat(row) * (Self.rowH + Self.rowGap), width: min(colW[col], card.width - Self.padX - colX[col]), height: Self.rowH)
                 itemRects.append((r, i))
                 drawCandidatePill(
                     rect: r,
                     radius: pillRadius,
                     isActive: i == state.highlightedIndex,
                     isHovered: hoverAction == .selectCandidate(i),
-                    displayIdx: i < 5 ? i + 1 : nil,
+                    displayIdx: row == activeRow ? col + 1 : nil,
                     text: text,
                     font: i == state.highlightedIndex ? candBold : candFont
                 )
             }
         } else {
-            var x = Self.padX
+            var widths = [CGFloat]()
+            widths.reserveCapacity(state.candidates.count)
             for (i, text) in state.candidates.enumerated() {
                 let isActive = i == state.highlightedIndex
                 let font = isActive ? candBold : candFont
                 let idxStr = "\(i + 1)."
                 let idxW = (idxStr as NSString).size(withAttributes: [.font: font]).width
                 let txtW = (text as NSString).size(withAttributes: [.font: font]).width
-                let w = Self.pillPadX + idxW + Self.idxGap + txtW + Self.pillPadX
-                let r = NSRect(x: x, y: rowStartY, width: w, height: Self.rowH)
+                widths.append(Self.pillPadX + idxW + Self.idxGap + txtW + Self.pillPadX)
+            }
+            fitWidths(&widths, budget: availW, gap: Self.itemGap, minW: minItemW)
+
+            var x = Self.padX
+            for (i, text) in state.candidates.enumerated() {
+                let isActive = i == state.highlightedIndex
+                let font = isActive ? candBold : candFont
+                let w = min(widths[i], card.width - Self.padX - x)
+                let r = NSRect(x: x, y: rowStartY, width: max(0, w), height: Self.rowH)
                 itemRects.append((r, i))
                 drawCandidatePill(
                     rect: r,
@@ -557,7 +620,7 @@ final class CandidateView: NSView {
                     text: text,
                     font: font
                 )
-                x += w + Self.itemGap
+                x += widths[i] + Self.itemGap
             }
         }
     }
@@ -590,15 +653,19 @@ final class CandidateView: NSView {
             idxStr.draw(at: NSPoint(x: x, y: rect.midY - sz.height * 0.5))
             x += sz.width + Self.idxGap
         }
+        let maxTextW = max(0, rect.maxX - Self.pillPadX - x)
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byTruncatingTail
         let txtStr = NSAttributedString(
             string: text,
             attributes: [
                 .font: font,
                 .foregroundColor: isActive ? Theme.textActive : Theme.textNormal,
+                .paragraphStyle: para,
             ]
         )
         let sz = txtStr.size()
-        txtStr.draw(at: NSPoint(x: x, y: rect.midY - sz.height * 0.5))
+        txtStr.draw(in: NSRect(x: x, y: rect.midY - sz.height * 0.5, width: maxTextW, height: sz.height + 2))
     }
 }
 
@@ -787,12 +854,33 @@ final class StatusBarView: NSView {
 
 final class LutraTextView: NSTextView {
     var onKey: ((NSEvent) -> Bool)?
+    var onShiftTap: (() -> Void)?
+    private var shiftSoloPending = false
 
     override func keyDown(with event: NSEvent) {
+        shiftSoloPending = false
         if let handler = onKey, handler(event) {
             return
         }
         super.keyDown(with: event)
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        let isShiftKey = event.keyCode == 56 || event.keyCode == 60
+        let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
+        if isShiftKey {
+            if mods == [.shift] {
+                shiftSoloPending = true
+            } else if mods.isEmpty && shiftSoloPending {
+                shiftSoloPending = false
+                onShiftTap?()
+            } else {
+                shiftSoloPending = false
+            }
+        } else {
+            shiftSoloPending = false
+        }
+        super.flagsChanged(with: event)
     }
 
     func caretScreenRect() -> NSRect {
@@ -930,6 +1018,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         textView.autoresizingMask = [.width]
         textView.onKey = { [weak self] event in
             self?.handleKeyEvent(event) ?? false
+        }
+        textView.onShiftTap = { [weak self] in
+            guard let self = self else { return }
+            self.applyState(self.bridge.shiftTap())
         }
 
         scroll.documentView = textView

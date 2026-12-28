@@ -6,11 +6,12 @@
 //! the floating draggable brand status bar (`[otter] 小水獭 | 中/En | ×`).
 //!
 //! Controls:
-//! - Click `中`/`En` pill on status bar or candidate popup to toggle CN/EN
-//! - Click `▾`/`▴` (or press `Tab`) while composing to expand/collapse 4×5 grid
-//! - Click any candidate directly (or press `1-5` / `Space`) to commit
+//! - Tap `Shift` alone: commit raw letters & switch to English when composing, or toggle CN/EN when idle
+//!   (enabled by default; pass `--no-shift-toggle` to disable)
+//! - Click tray icon (left-click) or `中`/`En` pill to toggle CN/EN
+//! - Click `▾`/`▴` (or press `Tab` / `↓`) while composing to expand/collapse 4×5 grid
+//! - Click any candidate directly (or press `1-5` on the active row / `Space`) to commit
 //! - Click `‹`/`›` (or press `-`/`=`) to paginate
-//! - Solo `Shift` tap toggle is OFF by default (pass `--shift-toggle` to enable)
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -18,17 +19,23 @@ use std::sync::{Arc, Mutex};
 
 use lutra_core::LutraEngine;
 use lutra_protocol::{CaretRect, Modifiers};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, SendInput, ToUnicode, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LSHIFT, VK_LWIN,
     VK_MENU, VK_NUMLOCK, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-    GetWindowRect, GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW,
+    CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+    GetMessageW, GetWindowRect, GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, GUITHREADINFO, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
     MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
@@ -56,7 +63,7 @@ thread_local! {
 }
 
 pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
-    let shift_toggle_enabled = std::env::args().any(|a| a == "--shift-toggle");
+    let shift_toggle_enabled = !std::env::args().any(|a| a == "--no-shift-toggle");
     let show_floating_bar = if std::env::args().any(|a| a == "--float-bar") {
         true
     } else if std::env::args().any(|a| a == "--tray" || a == "--minimized") {
@@ -74,11 +81,11 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
         engine.user_dict_entry_count()
     );
     println!("  任务栏托盘: 左键切换中/英 · 双击或右键可显示/收起悬浮状态条");
-    println!("  展开选词: 点击候选栏上的 [▾/▴] 或按 Tab；支持直接鼠标点击选词");
+    println!("  展开选词: 点击候选栏上的 [▾/▴] 或按 ↓/Tab；支持直接鼠标点击或按当前行 1-5 选词");
     if shift_toggle_enabled {
-        println!("  已启用 --shift-toggle (轻按 Shift 也可切换)");
+        println!("  轻按 Shift: 输入中直接上屏原字母并切英文；空闲时切换中/英 (--no-shift-toggle 可关闭)");
     } else {
-        println!("  默认不拦截 Shift 键，避免与微信输入法等其它输入法冲突");
+        println!("  已通过 --no-shift-toggle 禁用 Shift 切换");
     }
     println!("  在托盘右键「退出小水獭」或关闭本控制台窗口即可干净退出。");
     println!("============================================================");
@@ -236,24 +243,32 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             st.engine.clear_context();
         }
 
-        // Only handle solo-Shift tap if explicitly opted in via --shift-toggle.
+        // Handle solo-Shift tap:
+        // - While composing: commit raw ASCII input verbatim and switch to English mode.
+        // - While idle: toggle Chinese (`中`) <-> English (`En`).
         if is_shift {
             if st.shift_toggle_enabled {
+                let mods = current_modifiers();
+                let other_mod = mods.ctrl || mods.alt || is_win_down();
                 match msg {
                     WM_KEYDOWN | WM_SYSKEYDOWN => {
-                        if !st.engine.is_composing() {
+                        if !other_mod {
                             st.shift_solo_pending = true;
+                        } else {
+                            st.shift_solo_pending = false;
                         }
                     }
                     WM_KEYUP | WM_SYSKEYUP => {
-                        if st.shift_solo_pending {
+                        if st.shift_solo_pending && !other_mod {
                             st.shift_solo_pending = false;
-                            let next_mode = !st.engine.is_chinese_mode();
-                            st.engine.set_chinese_mode(next_mode);
-                            st.ui.set_chinese_mode(next_mode);
-                            if !next_mode {
-                                st.ui.hide();
+                            let out = st.engine.handle_shift_tap();
+                            st.ui.set_chinese_mode(st.engine.is_chinese_mode());
+                            st.ui.update_candidates(out.candidate_state);
+                            if let Some(commit) = out.commit {
+                                send_unicode_text(&commit);
                             }
+                        } else {
+                            st.shift_solo_pending = false;
                         }
                     }
                     _ => {}
@@ -262,7 +277,9 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             return false;
         }
 
-        st.shift_solo_pending = false;
+        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            st.shift_solo_pending = false;
+        }
 
         if msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN {
             return false;
@@ -357,10 +374,99 @@ unsafe fn vk_to_ascii(vk_code: u16, scan_code: u32) -> Option<char> {
     }
 }
 
+/// Detect Windows 10/11 UWP immersive shell overlays (Start Menu / Windows Search)
+/// which run in a protected Z-order band (`ZBID_IMMERSIVE_INACTIVEMOBODY`) above
+/// regular unsigned `HWND_TOPMOST` desktop windows.
+unsafe fn is_immersive_shell_overlay(fg: HWND) -> bool {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(fg, Some(&mut pid));
+    if pid != 0 {
+        if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                proc_handle,
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(proc_handle);
+            if ok && len > 0 {
+                let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                if let Some(exe) = path.rsplit('\\').next() {
+                    if matches!(
+                        exe,
+                        "startmenuexperiencehost.exe"
+                            | "searchui.exe"
+                            | "searchapp.exe"
+                            | "searchhost.exe"
+                            | "shellexperiencehost.exe"
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let mut cls = [0u16; 128];
+    let n = GetClassNameW(fg, &mut cls);
+    if n > 0 {
+        let name = String::from_utf16_lossy(&cls[..n as usize]);
+        if name == "Shell_TrayWnd" {
+            return true;
+        }
+    }
+    false
+}
+
 unsafe fn query_foreground_caret(fg: HWND) -> Option<CaretRect> {
     if fg.0.is_null() {
         return None;
     }
+
+    // For Windows 10/11 Start Menu & Search overlays, regular desktop TOPMOST windows
+    // cannot paint over the UWP Shell Z-band without signed uiAccess; dock the popup
+    // cleanly right beside the Start Menu edge so candidates stay 100% visible!
+    if is_immersive_shell_overlay(fg) {
+        let mut win_rc = RECT::default();
+        if GetWindowRect(fg, &mut win_rc).is_ok() {
+            let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let wa = if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                mi.rcWork
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                }
+            };
+            let right_space = wa.right - win_rc.right;
+            let left_space = win_rc.left - wa.left;
+            let top_space = win_rc.top - wa.top;
+            let (cx, cy) = if right_space >= 240 {
+                (win_rc.right + 12, (win_rc.bottom - 110).clamp(wa.top + 16, wa.bottom - 90))
+            } else if left_space >= 240 {
+                ((win_rc.left - 320).max(wa.left + 12), (win_rc.bottom - 110).clamp(wa.top + 16, wa.bottom - 90))
+            } else if top_space >= 90 {
+                ((win_rc.left + 20).clamp(wa.left + 12, wa.right - 260), (win_rc.top - 80).max(wa.top + 8))
+            } else {
+                (wa.right - 360, wa.bottom - 110)
+            };
+            return Some(CaretRect {
+                left: cx,
+                top: cy,
+                right: cx + 2,
+                bottom: cy + 20,
+            });
+        }
+    }
+
     let tid = GetWindowThreadProcessId(fg, None);
     if tid != 0 {
         let mut gti = GUITHREADINFO {
