@@ -1,9 +1,39 @@
-//! Local adaptive user dictionary with built-in privacy/incognito guard.
+//! Local adaptive user dictionary with atomic disk persistence and built-in
+//! privacy/incognito guard.
 //!
-//! When `sensitive_mode` is enabled (e.g., password fields or blacklisted
-//! financial terminals), all learning and context memory are strictly suppressed.
+//! Security guarantees:
+//! - Only stores `(pinyin_key, word, count)` — volatile sentence `context` is
+//!   NEVER written to disk.
+//! - Pure numeric strings (account numbers, IDs, card numbers) are never learned.
+//! - When `sensitive_mode` is enabled (password fields / blacklisted terminals),
+//!   all learning, persistence, and context memory are strictly suppressed.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const USER_DICT_MAGIC: &[u8; 4] = b"LTRU";
+const USER_DICT_VERSION: u32 = 1;
+/// Hard cap on stored entries to keep file size tiny (< 100 KB typical) and load instant.
+const MAX_STORED_ENTRIES: usize = 20_000;
+
+#[derive(Debug, Error)]
+pub enum UserDictError {
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("binary codec error: {0}")]
+    Codec(#[from] bincode::Error),
+    #[error("invalid user dictionary file: {0}")]
+    InvalidFormat(&'static str),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedUserDict {
+    entries: Vec<(String, String, u32)>,
+}
 
 #[derive(Debug, Default)]
 pub struct UserDictionary {
@@ -13,11 +43,109 @@ pub struct UserDictionary {
     context: String,
     /// When true, do not record any words and keep context empty.
     sensitive_mode: bool,
+    /// Optional local file path for automatic persistence.
+    storage_path: Option<PathBuf>,
+    /// True when in-memory counts have unpersisted changes.
+    dirty: bool,
 }
 
 impl UserDictionary {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach a local file path, loading existing learned counts if the file exists.
+    pub fn attach_storage(&mut self, path: PathBuf) -> Result<usize, UserDictError> {
+        let mut loaded = 0usize;
+        if path.exists() {
+            loaded = self.load_from_file(&path)?;
+        }
+        self.storage_path = Some(path);
+        self.dirty = false;
+        Ok(loaded)
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.counts.len()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn load_from_file(&mut self, path: &Path) -> Result<usize, UserDictError> {
+        let bytes = fs::read(path)?;
+        if bytes.len() < 8 || &bytes[0..4] != USER_DICT_MAGIC {
+            return Err(UserDictError::InvalidFormat("missing LTRU header"));
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        if version != USER_DICT_VERSION {
+            return Err(UserDictError::InvalidFormat("unsupported LTRU version"));
+        }
+        let payload: PersistedUserDict = bincode::deserialize(&bytes[8..])?;
+        let mut count = 0usize;
+        for (pinyin, word, hits) in payload.entries {
+            if pinyin.is_empty() || word.is_empty() || hits == 0 {
+                continue;
+            }
+            if word.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let entry = self.counts.entry((pinyin, word)).or_insert(0);
+            *entry = (*entry).max(hits);
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Atomically persist learned word counts to `path` via temp file + rename.
+    pub fn save_to_file(&mut self, path: &Path) -> Result<(), UserDictError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let mut entries: Vec<(String, String, u32)> = self
+            .counts
+            .iter()
+            .filter(|((_, word), &hits)| hits > 0 && !word.chars().all(|c| c.is_ascii_digit()))
+            .map(|((pinyin, word), &hits)| (pinyin.clone(), word.clone(), hits))
+            .collect();
+
+        // Keep highest-frequency learned words if over cap.
+        if entries.len() > MAX_STORED_ENTRIES {
+            entries.sort_by(|a, b| b.2.cmp(&a.2));
+            entries.truncate(MAX_STORED_ENTRIES);
+        }
+
+        let payload = PersistedUserDict { entries };
+        let encoded = bincode::serialize(&payload)?;
+        let mut out = Vec::with_capacity(8 + encoded.len());
+        out.extend_from_slice(USER_DICT_MAGIC);
+        out.extend_from_slice(&USER_DICT_VERSION.to_le_bytes());
+        out.extend_from_slice(&encoded);
+
+        let tmp_path = path.with_extension("ltru.tmp");
+        fs::write(&tmp_path, out)?;
+        // Windows `rename` fails if destination exists on some versions, so remove first safely.
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+        fs::rename(&tmp_path, path)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Flush changes to the attached storage path if dirty.
+    pub fn flush(&mut self) -> Result<(), UserDictError> {
+        if !self.dirty {
+            return Ok(());
+        }
+        if let Some(path) = self.storage_path.clone() {
+            self.save_to_file(&path)?;
+        }
+        Ok(())
     }
 
     pub fn set_sensitive_mode(&mut self, sensitive: bool) {
@@ -58,6 +186,7 @@ impl UserDictionary {
                 .entry((pinyin_key.to_string(), word.to_string()))
                 .or_insert(0);
             *entry = entry.saturating_add(1);
+            self.dirty = true;
         }
 
         self.context.push_str(word);
@@ -86,6 +215,12 @@ impl UserDictionary {
     }
 }
 
+impl Drop for UserDictionary {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +236,30 @@ mod tests {
         assert_eq!(ud.context(), "");
         ud.record_commit("mi ma", "密码");
         assert_eq!(ud.boost_score("mi ma", "密码"), 0.0);
+    }
+
+    #[test]
+    fn persists_learned_words_and_skips_numbers_and_context() {
+        let tmp_dir = std::env::temp_dir().join(format!("lutra_ud_test_{}", std::process::id()));
+        let path = tmp_dir.join("user_dict.ltru");
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        {
+            let mut ud = UserDictionary::new();
+            assert_eq!(ud.attach_storage(path.clone()).unwrap(), 0);
+            ud.record_commit("tai kang", "泰康");
+            ud.record_commit("tai kang", "泰康");
+            ud.record_commit("123456", "123456");
+            ud.flush().unwrap();
+        }
+
+        let mut restored = UserDictionary::new();
+        let loaded = restored.attach_storage(path.clone()).unwrap();
+        assert_eq!(loaded, 1);
+        assert!(restored.boost_score("tai kang", "泰康") > 1.0);
+        assert_eq!(restored.boost_score("123456", "123456"), 0.0);
+        assert_eq!(restored.context(), "");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

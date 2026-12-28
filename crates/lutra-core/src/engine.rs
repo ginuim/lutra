@@ -15,6 +15,7 @@ use crate::user_dict::UserDictionary;
 /// Standard Windows virtual key codes used across both CLI and Windows TSF.
 pub mod vk {
     pub const BACK: u16 = 0x08;
+    pub const TAB: u16 = 0x09;
     pub const RETURN: u16 = 0x0D;
     pub const SHIFT: u16 = 0x10;
     pub const ESCAPE: u16 = 0x1B;
@@ -29,8 +30,10 @@ pub mod vk {
     pub const OEM_PLUS: u16 = 0xBB; // '='
 }
 
-/// Number of candidates displayed per page.
+/// Number of candidates displayed per page in compact single-row mode.
 pub const PAGE_SIZE: usize = 5;
+/// Number of candidates displayed per page in expanded multi-row grid mode (4 rows × 5 cols).
+pub const EXPANDED_PAGE_SIZE: usize = 20;
 
 #[derive(Debug, Clone)]
 pub struct KeyOutcome {
@@ -63,8 +66,10 @@ pub struct LutraEngine {
     preedit: String,
     /// Zero-based page index.
     page: usize,
-    /// Highlighted index within the current page (0..PAGE_SIZE).
+    /// Highlighted index within the current page.
     highlighted_in_page: usize,
+    /// True when candidate list is expanded into a multi-row grid.
+    expanded: bool,
 }
 
 impl LutraEngine {
@@ -88,6 +93,22 @@ impl LutraEngine {
         self.dict.entry_count()
     }
 
+    /// Attach a persistent user dictionary file (loads existing counts immediately).
+    pub fn attach_user_dict(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> Result<usize, crate::user_dict::UserDictError> {
+        self.user_dict.attach_storage(path)
+    }
+
+    pub fn flush_user_dict(&mut self) {
+        let _ = self.user_dict.flush();
+    }
+
+    pub fn user_dict_entry_count(&self) -> usize {
+        self.user_dict.entry_count()
+    }
+
     pub fn with_components(dict: Dictionary, reranker: Box<dyn Reranker>) -> Self {
         Self {
             dict,
@@ -99,6 +120,7 @@ impl LutraEngine {
             preedit: String::new(),
             page: 0,
             highlighted_in_page: 0,
+            expanded: false,
         }
     }
 
@@ -135,6 +157,42 @@ impl LutraEngine {
         self.preedit.clear();
         self.page = 0;
         self.highlighted_in_page = 0;
+        self.expanded = false;
+    }
+
+    /// Toggle expanded multi-row candidate grid while composing.
+    pub fn toggle_expanded(&mut self) -> KeyOutcome {
+        if self.is_composing() && !self.candidates.is_empty() {
+            let abs_idx = self.page * self.active_page_size() + self.highlighted_in_page;
+            self.expanded = !self.expanded;
+            let new_ps = self.active_page_size();
+            self.page = abs_idx / new_ps;
+            self.highlighted_in_page = abs_idx % new_ps;
+        }
+        self.outcome(true, None)
+    }
+
+    pub fn prev_page_outcome(&mut self) -> KeyOutcome {
+        self.prev_page();
+        self.outcome(true, None)
+    }
+
+    pub fn next_page_outcome(&mut self) -> KeyOutcome {
+        self.next_page();
+        self.outcome(true, None)
+    }
+
+    pub fn select_in_page_outcome(&mut self, index_in_page: usize) -> KeyOutcome {
+        let commit = self.select_in_page(index_in_page);
+        self.outcome(true, commit)
+    }
+
+    fn active_page_size(&self) -> usize {
+        if self.expanded {
+            EXPANDED_PAGE_SIZE
+        } else {
+            PAGE_SIZE
+        }
     }
 
     /// Read-only key test matching TSF `OnTestKeyDown`.
@@ -162,6 +220,7 @@ impl LutraEngine {
             return matches!(
                 vk_code,
                 vk::BACK
+                    | vk::TAB
                     | vk::RETURN
                     | vk::ESCAPE
                     | vk::SPACE
@@ -227,9 +286,17 @@ impl LutraEngine {
                 }
                 self.outcome(true, None)
             }
+            vk::TAB => self.toggle_expanded(),
             vk::ESCAPE => {
-                self.reset();
-                self.outcome(true, None)
+                if self.expanded {
+                    self.expanded = false;
+                    self.page = 0;
+                    self.highlighted_in_page = 0;
+                    self.outcome(true, None)
+                } else {
+                    self.reset();
+                    self.outcome(true, None)
+                }
             }
             vk::RETURN => {
                 let raw = std::mem::take(&mut self.raw_input);
@@ -249,19 +316,21 @@ impl LutraEngine {
                 self.outcome(true, None)
             }
             vk::UP | vk::LEFT => {
+                let ps = self.active_page_size();
                 if self.highlighted_in_page > 0 {
                     self.highlighted_in_page -= 1;
                 } else if self.page > 0 {
                     self.page -= 1;
-                    self.highlighted_in_page = PAGE_SIZE - 1;
+                    self.highlighted_in_page = ps - 1;
                 }
                 self.outcome(true, None)
             }
             vk::DOWN | vk::RIGHT => {
+                let ps = self.active_page_size();
                 let page_len = self.current_page_len();
                 if self.highlighted_in_page + 1 < page_len {
                     self.highlighted_in_page += 1;
-                } else if (self.page + 1) * PAGE_SIZE < self.candidates.len() {
+                } else if (self.page + 1) * ps < self.candidates.len() {
                     self.page += 1;
                     self.highlighted_in_page = 0;
                 }
@@ -286,10 +355,11 @@ impl LutraEngine {
     }
 
     fn select_in_page(&mut self, index_in_page: usize) -> Option<String> {
-        let abs_idx = self.page * PAGE_SIZE + index_in_page;
+        let abs_idx = self.page * self.active_page_size() + index_in_page;
         let chosen = self.candidates.get(abs_idx).cloned();
         if let Some(cand) = chosen {
             self.user_dict.record_commit(&cand.pinyin_key, &cand.text);
+            let _ = self.user_dict.flush();
             self.reset();
             Some(cand.text)
         } else {
@@ -311,20 +381,23 @@ impl LutraEngine {
     }
 
     fn next_page(&mut self) {
-        if (self.page + 1) * PAGE_SIZE < self.candidates.len() {
+        let ps = self.active_page_size();
+        if (self.page + 1) * ps < self.candidates.len() {
             self.page += 1;
             self.highlighted_in_page = 0;
         }
     }
 
     fn current_page_len(&self) -> usize {
-        let start = self.page * PAGE_SIZE;
-        self.candidates.len().saturating_sub(start).min(PAGE_SIZE)
+        let ps = self.active_page_size();
+        let start = self.page * ps;
+        self.candidates.len().saturating_sub(start).min(ps)
     }
 
     fn outcome(&self, handled: bool, commit: Option<String>) -> KeyOutcome {
-        let start = self.page * PAGE_SIZE;
-        let end = (start + PAGE_SIZE).min(self.candidates.len());
+        let ps = self.active_page_size();
+        let start = self.page * ps;
+        let end = (start + ps).min(self.candidates.len());
         let page_items = if start < end {
             self.candidates[start..end]
                 .iter()
@@ -348,6 +421,8 @@ impl LutraEngine {
                 highlighted_index: self.highlighted_in_page,
                 page: self.page,
                 has_next_page: end < self.candidates.len(),
+                expanded: self.expanded,
+                total_candidates: self.candidates.len(),
             },
         }
     }
@@ -384,7 +459,7 @@ impl LutraEngine {
             let all_full = tokens.iter().all(|t| t.is_full_syllable);
 
             // 1) Whole-span exact match (normalized to per-syllable scale + whole-word bonus).
-            for entry in self.dict.lookup_exact(tokens).iter().take(12) {
+            for entry in self.dict.lookup_exact(tokens).iter().take(36) {
                 if seen.insert(entry.word.clone()) {
                     let boost = self.user_dict.boost_score(&entry.pinyin, &entry.word);
                     pool.push(RankedCandidate {
@@ -466,13 +541,13 @@ impl LutraEngine {
             }
         }
 
-        // Keep top 16 before neural reranking (full-span candidates always prioritized).
+        // Keep top 40 so the expanded candidate grid has rich choices.
         pool.sort_by(|a, b| {
             b.covers_all
                 .cmp(&a.covers_all)
                 .then_with(|| b.base_score.total_cmp(&a.base_score))
         });
-        pool.truncate(16);
+        pool.truncate(40);
 
         // L2: Neural + N-gram reranking for multi-character candidates or when context exists.
         let context = self.user_dict.context();

@@ -69,6 +69,12 @@ pub struct CandidateState {
     pub highlighted_index: usize,
     pub page: usize,
     pub has_next_page: bool,
+    /// True when candidate popup is expanded into a multi-row grid.
+    #[serde(default)]
+    pub expanded: bool,
+    /// Total candidates available for the current query.
+    #[serde(default)]
+    pub total_candidates: usize,
 }
 
 /// Requests sent from `lutra-tsf` to `lutra-daemon`.
@@ -191,6 +197,8 @@ mod tests {
                 highlighted_index: 0,
                 page: 0,
                 has_next_page: false,
+                expanded: false,
+                total_candidates: 1,
             },
         };
         let mut rbuf = Vec::new();

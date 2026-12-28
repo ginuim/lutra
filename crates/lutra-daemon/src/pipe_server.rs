@@ -48,7 +48,36 @@ impl DaemonState {
     }
 }
 
+pub fn default_user_dict_path() -> Option<std::path::PathBuf> {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return Some(std::path::PathBuf::from(appdata).join("Lutra").join("user_dict.ltru"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return Some(dir.join("user_dict.ltru"));
+        }
+    }
+    None
+}
+
 pub fn load_daemon_engine() -> LutraEngine {
+    let mut engine = load_base_engine();
+    if let Some(ud_path) = default_user_dict_path() {
+        match engine.attach_user_dict(ud_path.clone()) {
+            Ok(n) => {
+                tracing::info!("Attached user dictionary {} ({} learned entries)", ud_path.display(), n);
+            }
+            Err(err) => {
+                tracing::warn!("Could not load user dictionary {}: {err}", ud_path.display());
+            }
+        }
+    }
+    engine
+}
+
+fn load_base_engine() -> LutraEngine {
     let mut candidates = Vec::new();
     if let Ok(env_path) = std::env::var("LUTRA_DICT_PATH") {
         candidates.push(std::path::PathBuf::from(env_path));

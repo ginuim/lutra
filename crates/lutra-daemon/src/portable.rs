@@ -1,17 +1,20 @@
 //! Zero-admin, registry-free portable preview mode (`lutra-daemon --portable`).
 //!
 //! Uses a user-mode low-level keyboard hook (`WH_KEYBOARD_LL`) combined with
-//! `SendInput(KEYEVENTF_UNICODE)`, the compact candidate popup, and the
-//! floating draggable brand status bar (`[otter] 小水獭 | 中/En | ×`).
+//! `SendInput(KEYEVENTF_UNICODE)`, the compact/expandable candidate popup,
+//! persistent user frequency learning (`%APPDATA%\Lutra\user_dict.ltru`), and
+//! the floating draggable brand status bar (`[otter] 小水獭 | 中/En | ×`).
 //!
-//! Note on Shift conflicts:
-//! - Solo `Shift` tap toggle is **OFF by default** so it never fights WeChat IME
-//!   or other installed IMEs. Switch CN/EN by clicking the `中`/`En` pill on
-//!   either the floating status bar or the candidate popup (zero focus steal).
-//! - Pass `--shift-toggle` if you explicitly want solo-Shift toggling.
+//! Controls:
+//! - Click `中`/`En` pill on status bar or candidate popup to toggle CN/EN
+//! - Click `▾`/`▴` (or press `Tab`) while composing to expand/collapse 4×5 grid
+//! - Click any candidate directly (or press `1-5` / `Space`) to commit
+//! - Click `‹`/`›` (or press `-`/`=`) to paginate
+//! - Solo `Shift` tap toggle is OFF by default (pass `--shift-toggle` to enable)
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use lutra_core::LutraEngine;
 use lutra_protocol::{CaretRect, Modifiers};
@@ -30,14 +33,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::candidate_window::CandidateWindowHandle;
+use crate::candidate_window::{CandidateWindowHandle, UiAction};
 use crate::pipe_server::load_daemon_engine;
 
 /// Signature tag placed in `dwExtraInfo` on every `SendInput` call so our own
 /// injected Unicode characters are never re-intercepted by the hook.
 const LUTRA_INJECTED_TAG: usize = 0x4C54_5241; // "LTRA"
 
-const WM_PORTABLE_TOGGLE_MODE: u32 = WM_APP + 10;
+const WM_PORTABLE_ACTION: u32 = WM_APP + 10;
 
 struct PortableState {
     engine: LutraEngine,
@@ -58,8 +61,13 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
 
     println!("============================================================");
     println!("  小水獭输入法 (Lutra) — 免管理员绿色体验模式 (--portable)");
-    println!("  已加载离线词库: {} 条", engine.dict_entry_count());
+    println!(
+        "  已加载离线词库: {} 条  |  已学习用户词: {} 条",
+        engine.dict_entry_count(),
+        engine.user_dict_entry_count()
+    );
     println!("  中/英文切换: 点击右下角状态条或候选栏上的 [中 / En] 按钮");
+    println!("  展开选词: 点击候选栏上的 [▾/▴] 或按 Tab；支持直接鼠标点击选词");
     if shift_toggle_enabled {
         println!("  已启用 --shift-toggle (轻按 Shift 也可切换)");
     } else {
@@ -69,20 +77,26 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
     println!("============================================================");
 
     let hook_thread_id = unsafe { GetCurrentThreadId() };
-    let on_toggle = Arc::new(move || unsafe {
-        let _ = PostThreadMessageW(
-            hook_thread_id,
-            WM_PORTABLE_TOGGLE_MODE,
-            WPARAM(0),
-            LPARAM(0),
-        );
-    });
-    let on_quit = Arc::new(move || unsafe {
-        let _ = PostThreadMessageW(hook_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+    let action_queue: Arc<Mutex<VecDeque<UiAction>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let q_tx = Arc::clone(&action_queue);
+
+    let on_action = Arc::new(move |action: UiAction| {
+        if let UiAction::Quit = action {
+            unsafe {
+                let _ = PostThreadMessageW(hook_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        if let Ok(mut q) = q_tx.lock() {
+            q.push_back(action);
+        }
+        unsafe {
+            let _ = PostThreadMessageW(hook_thread_id, WM_PORTABLE_ACTION, WPARAM(0), LPARAM(0));
+        }
     });
 
     ui.set_chinese_mode(true);
-    ui.enable_status_bar(on_toggle, on_quit);
+    ui.enable_status_bar(on_action);
 
     PORTABLE_STATE.with(|cell| {
         *cell.borrow_mut() = Some(PortableState {
@@ -104,8 +118,8 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if msg.message == WM_PORTABLE_TOGGLE_MODE {
-                toggle_chinese_mode();
+            if msg.message == WM_PORTABLE_ACTION {
+                drain_ui_actions(&action_queue);
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -115,22 +129,67 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
         let _ = UnhookWindowsHookEx(hook);
     }
 
+    // Ensure user dictionary is flushed cleanly on exit.
+    PORTABLE_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            st.engine.flush_user_dict();
+        }
+    });
+
     Ok(())
 }
 
-fn toggle_chinese_mode() {
+fn drain_ui_actions(queue: &Arc<Mutex<VecDeque<UiAction>>>) {
+    loop {
+        let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+        let Some(action) = next else {
+            break;
+        };
+        handle_ui_action(action);
+    }
+}
+
+fn handle_ui_action(action: UiAction) {
     PORTABLE_STATE.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            let next_mode = !st.engine.is_chinese_mode();
-            st.engine.set_chinese_mode(next_mode);
-            st.ui.set_chinese_mode(next_mode);
-            if !next_mode {
-                st.ui.hide();
+        let mut borrow = cell.borrow_mut();
+        let Some(st) = borrow.as_mut() else {
+            return;
+        };
+        match action {
+            UiAction::ToggleMode => {
+                let next_mode = !st.engine.is_chinese_mode();
+                st.engine.set_chinese_mode(next_mode);
+                st.ui.set_chinese_mode(next_mode);
+                if !next_mode {
+                    st.ui.hide();
+                }
+                println!(
+                    "[Lutra] 切换为: {}",
+                    if next_mode { "中文拼音" } else { "英文直通" }
+                );
             }
-            println!(
-                "[Lutra] 切换为: {}",
-                if next_mode { "中文拼音" } else { "英文直通" }
-            );
+            UiAction::ToggleExpand => {
+                let out = st.engine.toggle_expanded();
+                st.ui.update_candidates(out.candidate_state);
+            }
+            UiAction::PrevPage => {
+                let out = st.engine.prev_page_outcome();
+                st.ui.update_candidates(out.candidate_state);
+            }
+            UiAction::NextPage => {
+                let out = st.engine.next_page_outcome();
+                st.ui.update_candidates(out.candidate_state);
+            }
+            UiAction::SelectCandidate(idx) => {
+                let out = st.engine.select_in_page_outcome(idx);
+                st.ui.update_candidates(out.candidate_state);
+                if let Some(commit) = out.commit {
+                    unsafe {
+                        send_unicode_text(&commit);
+                    }
+                }
+            }
+            UiAction::Quit => {}
         }
     });
 }

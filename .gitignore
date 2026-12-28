@@ -12,4 +12,6 @@ Cargo.lock
 *.onnx
 *.bin
 *.ltrd
+*.ltru
+*.ltru.tmp
 /data/rime-ice/

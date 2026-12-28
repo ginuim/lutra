@@ -1,9 +1,12 @@
 //! Compact, non-activating UI windows hosted in `lutra-daemon`:
-//! 1. Candidate popup window (tightly hugs candidates, mini otter brand badge,
-//!    clickable `中`/`En` pill, double-buffered, Win11 subtle rounded corners).
+//! 1. Candidate popup window:
+//!    - Compact single-row mode (52px tall, tightly wraps candidates)
+//!    - Expandable 4×5 grid mode (`▾`/`▴` button or `Tab` key) with click-to-select
+//!    - Clickable `‹`/`›` page arrows, mini otter brand badge, and `中`/`En` pill
+//!    - Double-buffered GDI painting, explicit arrow/hand cursors (`WM_SETCURSOR`),
+//!      and Win11 subtle rounded corners.
 //! 2. Floating compact status bar (`--portable` mode): draggable brand pill with
-//!    an otter head emblem, clickable `中`/`En` mode toggle (avoids Shift conflicts
-//!    with WeChat IME / Windows), and a clean `×` exit button.
+//!    an otter head emblem, clickable `中`/`En` mode toggle, and a clean `×` exit button.
 //!
 //! All windows use `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` and
 //! handle `WM_MOUSEACTIVATE => MA_NOACTIVATE` so clicking them NEVER steals focus.
@@ -29,25 +32,30 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowRect, LoadCursorW,
-    PostMessageW, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
-    MA_NOACTIVATE, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, WM_APP, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEACTIVATE,
-    WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEACTIVATE, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_LUTRA_REFRESH: u32 = WM_APP + 1;
 const WM_LUTRA_STATUS_REFRESH: u32 = WM_APP + 2;
 
 // Candidate popup metrics (compact & crisp).
-const WIN_HEIGHT: i32 = 52;
+const HEADER_HEIGHT: i32 = 24;
+const ROW_HEIGHT: i32 = 22;
+const ROW_GAP: i32 = 4;
+const WIN_BOTTOM_PAD: i32 = 5;
+const COMPACT_HEIGHT: i32 = 52;
+const GRID_COLS: usize = 5;
 const PAD_X: i32 = 10;
 const PILL_PAD_X: i32 = 6;
 const ITEM_GAP: i32 = 6;
-const MIN_WIN_WIDTH: i32 = 136;
-const MAX_WIN_WIDTH: i32 = 580;
+const MIN_WIN_WIDTH: i32 = 152;
+const MAX_WIN_WIDTH: i32 = 600;
 
 // Floating status bar metrics.
 const BAR_WIDTH: i32 = 148;
@@ -66,7 +74,7 @@ const COL_IDX_ACTIVE: COLORREF = COLORREF(0x00FFD2A3); // #A3D2FF active index
 const COL_TEXT_ACTIVE: COLORREF = COLORREF(0x00FFFFFF); // #FFFFFF crisp white
 const COL_IDX_NORMAL: COLORREF = COLORREF(0x00948C85); // #858C94 muted index
 const COL_TEXT_NORMAL: COLORREF = COLORREF(0x00EBE6E2); // #E2E6EB soft off-white
-const COL_PAGER: COLORREF = COLORREF(0x008A827A); // #7A828A subtle page arrows
+const COL_PAGER: COLORREF = COLORREF(0x00ABA39B); // #9BA3AB pager / expand glyph
 
 // Lutra (otter) brand colors.
 const COL_OTTER_FUR: COLORREF = COLORREF(0x004A7DB5); // #B57D4A warm otter brown
@@ -80,7 +88,18 @@ const COL_MODE_CN_TXT: COLORREF = COLORREF(0x00FFFFFF);
 const COL_MODE_EN_TXT: COLORREF = COLORREF(0x00C8C0BA);
 const COL_CLOSE_TXT: COLORREF = COLORREF(0x008C8580);
 
-pub type ActionCallback = Arc<dyn Fn() + Send + Sync>;
+/// Interactive actions emitted by clicking controls on the candidate popup or status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiAction {
+    ToggleMode,
+    Quit,
+    ToggleExpand,
+    PrevPage,
+    NextPage,
+    SelectCandidate(usize),
+}
+
+pub type UiActionCallback = Arc<dyn Fn(UiAction) + Send + Sync>;
 
 #[derive(Default)]
 struct UiModel {
@@ -89,10 +108,13 @@ struct UiModel {
     visible: bool,
     chinese_mode: bool,
     show_status_bar: bool,
-    on_toggle_mode: Option<ActionCallback>,
-    on_quit: Option<ActionCallback>,
-    /// Cached toggle pill rect inside candidate popup (for click hit-testing).
+    on_action: Option<UiActionCallback>,
+    // Cached hit-test rectangles inside the candidate popup.
     popup_toggle_rect: RECT,
+    popup_expand_rect: RECT,
+    popup_prev_rect: RECT,
+    popup_next_rect: RECT,
+    popup_item_rects: Vec<(RECT, usize)>,
 }
 
 #[derive(Clone)]
@@ -125,12 +147,11 @@ impl CandidateWindowHandle {
         }
     }
 
-    /// Enable the floating draggable status bar (used in `--portable` mode).
-    pub fn enable_status_bar(&self, on_toggle_mode: ActionCallback, on_quit: ActionCallback) {
+    /// Enable the floating draggable status bar and wire UI actions (used in `--portable` mode).
+    pub fn enable_status_bar(&self, on_action: UiActionCallback) {
         if let Ok(mut m) = self.model.lock() {
             m.show_status_bar = true;
-            m.on_toggle_mode = Some(on_toggle_mode);
-            m.on_quit = Some(on_quit);
+            m.on_action = Some(on_action);
         }
         self.notify_status_refresh();
     }
@@ -162,6 +183,7 @@ impl CandidateWindowHandle {
         if let Ok(mut m) = self.model.lock() {
             m.visible = false;
             m.state = CandidateState::default();
+            m.popup_item_rects.clear();
         }
         self.notify_refresh();
     }
@@ -213,6 +235,22 @@ thread_local! {
     }) };
 }
 
+fn emit_action(action: UiAction) {
+    let cb = UI_MODEL.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|arc| arc.lock().ok().and_then(|m| m.on_action.clone()))
+    });
+    if let Some(f) = cb {
+        f(action);
+    }
+}
+
+#[inline]
+fn rect_contains(r: &RECT, x: i32, y: i32) -> bool {
+    r.right > r.left && r.bottom > r.top && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
 fn run_ui_thread(
     model: Arc<Mutex<UiModel>>,
     popup_slot: Arc<Mutex<Option<isize>>>,
@@ -227,10 +265,9 @@ fn run_ui_thread(
             Ok(h) => h,
             Err(_) => return,
         };
-
         let arrow_cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
 
-        // 1. Register & create candidate popup window.
+        // 1. Candidate popup window.
         let popup_class = w!("LutraCandidateWindowClass");
         let wc_popup = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -251,7 +288,7 @@ fn run_ui_thread(
             0,
             0,
             200,
-            WIN_HEIGHT,
+            COMPACT_HEIGHT,
             None,
             None,
             hinstance,
@@ -269,7 +306,7 @@ fn run_ui_thread(
             }
         }
 
-        // 2. Register & create floating status bar window (bottom-right above taskbar).
+        // 2. Floating draggable status bar window (bottom-right above taskbar).
         let bar_class = w!("LutraStatusBarClass");
         let wc_bar = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -321,7 +358,6 @@ fn run_ui_thread(
             if let Ok(mut slot) = bar_slot.lock() {
                 *slot = Some(bar_hwnd.0 as isize);
             }
-            // If enable_status_bar() raced before hwnd creation, refresh immediately.
             let _ = PostMessageW(bar_hwnd, WM_LUTRA_STATUS_REFRESH, WPARAM(0), LPARAM(0));
         }
 
@@ -383,23 +419,14 @@ unsafe fn draw_otter_icon(hdc: HDC, x: i32, y: i32, size: i32) {
     let old_b = SelectObject(hdc, ear_brush);
     let old_p = SelectObject(hdc, ear_pen);
 
-    // Two small rounded ears.
     let ear_r = (size / 5).max(2);
     let _ = Ellipse(hdc, x, y, x + ear_r * 2, y + ear_r * 2);
-    let _ = Ellipse(
-        hdc,
-        x + size - ear_r * 2,
-        y,
-        x + size,
-        y + ear_r * 2,
-    );
+    let _ = Ellipse(hdc, x + size - ear_r * 2, y, x + size, y + ear_r * 2);
 
-    // Round otter head.
     SelectObject(hdc, fur_brush);
     SelectObject(hdc, fur_pen);
     let _ = Ellipse(hdc, x, y + 1, x + size, y + size);
 
-    // Soft cream muzzle oval.
     SelectObject(hdc, muz_brush);
     SelectObject(hdc, muz_pen);
     let mx1 = x + size / 5;
@@ -408,7 +435,6 @@ unsafe fn draw_otter_icon(hdc: HDC, x: i32, y: i32, size: i32) {
     let my2 = y + size - 1;
     let _ = Ellipse(hdc, mx1, my1, mx2, my2);
 
-    // Tiny eyes and nose.
     SelectObject(hdc, nose_brush);
     SelectObject(hdc, nose_pen);
     let dot = if size >= 14 { 2 } else { 1 };
@@ -477,31 +503,36 @@ unsafe fn draw_mode_pill(hdc: HDC, rect: RECT, chinese_mode: bool, font_height: 
     let _ = DeleteObject(pill_pen);
 }
 
-fn trigger_toggle_mode() {
-    let cb = UI_MODEL.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .and_then(|arc| arc.lock().ok().and_then(|m| m.on_toggle_mode.clone()))
-    });
-    if let Some(f) = cb {
-        f();
-    }
-}
-
-fn trigger_quit() {
-    let cb = UI_MODEL.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .and_then(|arc| arc.lock().ok().and_then(|m| m.on_quit.clone()))
-    });
-    if let Some(f) = cb {
-        f();
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Candidate popup WndProc
 // ---------------------------------------------------------------------------
+
+unsafe fn hit_test_popup(lx: i32, ly: i32) -> Option<UiAction> {
+    UI_MODEL.with(|cell| {
+        let borrow = cell.borrow();
+        let arc = borrow.as_ref()?;
+        let m = arc.lock().ok()?;
+
+        if rect_contains(&m.popup_toggle_rect, lx, ly) {
+            return Some(UiAction::ToggleMode);
+        }
+        if rect_contains(&m.popup_expand_rect, lx, ly) {
+            return Some(UiAction::ToggleExpand);
+        }
+        if rect_contains(&m.popup_prev_rect, lx, ly) {
+            return Some(UiAction::PrevPage);
+        }
+        if rect_contains(&m.popup_next_rect, lx, ly) {
+            return Some(UiAction::NextPage);
+        }
+        for &(r, idx) in &m.popup_item_rects {
+            if rect_contains(&r, lx, ly) {
+                return Some(UiAction::SelectCandidate(idx));
+            }
+        }
+        None
+    })
+}
 
 unsafe extern "system" fn popup_wnd_proc(
     hwnd: HWND,
@@ -514,20 +545,11 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_SETCURSOR => {
             let mut pt = POINT::default();
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+            let _ = GetCursorPos(&mut pt);
             let mut wr = RECT::default();
             let _ = GetWindowRect(hwnd, &mut wr);
-            let lx = pt.x - wr.left;
-            let ly = pt.y - wr.top;
-            let over_toggle = UI_MODEL.with(|cell| {
-                cell.borrow().as_ref().and_then(|arc| {
-                    arc.lock().ok().map(|m| {
-                        let r = m.popup_toggle_rect;
-                        lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom
-                    })
-                })
-            });
-            let cursor_id = if over_toggle == Some(true) {
+            let action = hit_test_popup(pt.x - wr.left, pt.y - wr.top);
+            let cursor_id = if action.is_some() {
                 IDC_HAND
             } else {
                 IDC_ARROW
@@ -540,16 +562,8 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let hit = UI_MODEL.with(|cell| {
-                cell.borrow().as_ref().and_then(|arc| {
-                    arc.lock().ok().map(|m| {
-                        let r = m.popup_toggle_rect;
-                        x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
-                    })
-                })
-            });
-            if hit == Some(true) {
-                trigger_toggle_mode();
+            if let Some(action) = hit_test_popup(x, y) {
+                emit_action(action);
             }
             LRESULT(0)
         }
@@ -565,10 +579,10 @@ unsafe extern "system" fn popup_wnd_proc(
     }
 }
 
-unsafe fn compute_tight_width(hwnd: HWND, state: &CandidateState) -> i32 {
+unsafe fn compute_popup_size(hwnd: HWND, state: &CandidateState) -> (i32, i32) {
     let hdc = GetDC(hwnd);
     if hdc.is_invalid() {
-        return 220;
+        return (220, COMPACT_HEIGHT);
     }
 
     let font_pre = make_ui_font(12, FW_MEDIUM.0 as i32);
@@ -576,23 +590,57 @@ unsafe fn compute_tight_width(hwnd: HWND, state: &CandidateState) -> i32 {
     let font_cand_bold = make_ui_font(14, FW_SEMIBOLD.0 as i32);
 
     let old = SelectObject(hdc, font_pre);
-    // Space for otter mini-icon (14px) + gap (5px) + preedit + pager + mode pill (26px).
-    let mut preedit_row_w = 14 + 5 + measure_text_width(hdc, &state.preedit) + 12 + 28;
+    // Header: icon(13) + gap(5) + preedit + gap(10) + pager(<=34) + expand(18) + mode(24)
+    let can_expand = state.total_candidates > GRID_COLS || state.expanded;
+    let mut header_w = 18 + measure_text_width(hdc, &state.preedit) + 12 + 26;
+    if can_expand {
+        header_w += 20;
+    }
     if state.page > 0 || state.has_next_page {
-        preedit_row_w += 22;
+        header_w += 32;
     }
 
-    let mut cand_row_w = 0i32;
-    for (i, c) in state.candidates.iter().enumerate() {
-        if i > 0 {
-            cand_row_w += ITEM_GAP;
+    let mut max_row_w = 0i32;
+    let row_count = if state.expanded {
+        (state.candidates.len() + GRID_COLS - 1) / GRID_COLS
+    } else {
+        1
+    };
+
+    if state.expanded {
+        // Compute uniform column widths so rows align cleanly like a modern IME panel.
+        let mut col_w = [0i32; GRID_COLS];
+        for (i, c) in state.candidates.iter().enumerate() {
+            let col = i % GRID_COLS;
+            let is_active = i == state.highlighted_index;
+            SelectObject(hdc, if is_active { font_cand_bold } else { font_cand });
+            let idx_str = if i < 5 {
+                format!("{}.", i + 1)
+            } else {
+                String::new()
+            };
+            let w = PILL_PAD_X
+                + measure_text_width(hdc, &idx_str)
+                + if idx_str.is_empty() { 0 } else { 2 }
+                + measure_text_width(hdc, &c.text)
+                + PILL_PAD_X;
+            col_w[col] = col_w[col].max(w);
         }
-        let is_active = i == state.highlighted_index;
-        SelectObject(hdc, if is_active { font_cand_bold } else { font_cand });
-        let idx_str = format!("{}.", i + 1);
-        let idx_w = measure_text_width(hdc, &idx_str);
-        let txt_w = measure_text_width(hdc, &c.text);
-        cand_row_w += PILL_PAD_X + idx_w + 2 + txt_w + PILL_PAD_X;
+        max_row_w = col_w.iter().sum::<i32>() + (GRID_COLS.saturating_sub(1) as i32) * ITEM_GAP;
+    } else {
+        for (i, c) in state.candidates.iter().enumerate() {
+            if i > 0 {
+                max_row_w += ITEM_GAP;
+            }
+            let is_active = i == state.highlighted_index;
+            SelectObject(hdc, if is_active { font_cand_bold } else { font_cand });
+            let idx_str = format!("{}.", i + 1);
+            max_row_w += PILL_PAD_X
+                + measure_text_width(hdc, &idx_str)
+                + 2
+                + measure_text_width(hdc, &c.text)
+                + PILL_PAD_X;
+        }
     }
 
     SelectObject(hdc, old);
@@ -601,8 +649,13 @@ unsafe fn compute_tight_width(hwnd: HWND, state: &CandidateState) -> i32 {
     let _ = DeleteObject(font_cand_bold);
     let _ = ReleaseDC(hwnd, hdc);
 
-    let content_w = preedit_row_w.max(cand_row_w);
-    (content_w + PAD_X * 2).clamp(MIN_WIN_WIDTH, MAX_WIN_WIDTH)
+    let width = (header_w.max(max_row_w) + PAD_X * 2).clamp(MIN_WIN_WIDTH, MAX_WIN_WIDTH);
+    let height = if state.expanded {
+        HEADER_HEIGHT + 2 + (row_count as i32) * (ROW_HEIGHT + ROW_GAP) + WIN_BOTTOM_PAD
+    } else {
+        COMPACT_HEIGHT
+    };
+    (width, height)
 }
 
 unsafe fn refresh_popup(hwnd: HWND) {
@@ -623,8 +676,7 @@ unsafe fn refresh_popup(hwnd: HWND) {
         return;
     }
 
-    let width = compute_tight_width(hwnd, &state);
-    let height = WIN_HEIGHT;
+    let (width, height) = compute_popup_size(hwnd, &state);
 
     let anchor_x = if caret.is_valid() { caret.left } else { 200 };
     let anchor_y = if caret.is_valid() { caret.bottom + 4 } else { 200 };
@@ -672,9 +724,10 @@ unsafe fn paint_popup(hwnd: HWND) {
 
     let mut ps = PAINTSTRUCT::default();
     let screen_hdc = BeginPaint(hwnd, &mut ps);
-    let rc = ps.rcPaint;
-    let w = (rc.right - rc.left).max(1);
-    let h = (rc.bottom - rc.top).max(1);
+    let mut wr = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut wr);
+    let w = (wr.right - wr.left).max(1);
+    let h = (wr.bottom - wr.top).max(1);
 
     let mem_dc = CreateCompatibleDC(screen_hdc);
     let mem_bmp = CreateCompatibleBitmap(screen_hdc, w, h);
@@ -702,145 +755,287 @@ unsafe fn paint_popup(hwnd: HWND) {
 
     let _ = SetBkMode(mem_dc, TRANSPARENT);
 
+    let mut next_toggle_rc = RECT::default();
+    let mut next_expand_rc = RECT::default();
+    let mut next_prev_rc = RECT::default();
+    let mut next_next_rc = RECT::default();
+    let mut next_item_rects: Vec<(RECT, usize)> = Vec::new();
+
     if let Some((st, chinese_mode)) = snapshot {
         let font_pre = make_ui_font(12, FW_MEDIUM.0 as i32);
+        let font_ctrl = make_ui_font(12, FW_SEMIBOLD.0 as i32);
         let font_cand = make_ui_font(14, FW_NORMAL.0 as i32);
         let font_cand_bold = make_ui_font(14, FW_SEMIBOLD.0 as i32);
 
-        // Mini otter brand emblem on the left of the preedit row.
+        // Mini otter brand emblem on the left.
         draw_otter_icon(mem_dc, PAD_X, 5, 13);
 
-        // Clickable 中/En mode pill on the right of the preedit row.
-        let toggle_rc = RECT {
+        // Right-aligned header controls (right -> left): [中/En]  [▾/▴]  [‹] [›]
+        next_toggle_rc = RECT {
             left: (w - PAD_X - 24).max(PAD_X),
             top: 3,
             right: (w - PAD_X).max(PAD_X + 24),
             bottom: 19,
         };
-        UI_MODEL.with(|cell| {
-            if let Some(arc) = cell.borrow().as_ref() {
-                if let Ok(mut m) = arc.lock() {
-                    m.popup_toggle_rect = toggle_rc;
-                }
-            }
-        });
-        draw_mode_pill(mem_dc, toggle_rc, chinese_mode, 11);
+        draw_mode_pill(mem_dc, next_toggle_rc, chinese_mode, 11);
 
-        // Preedit string.
-        let old_font = SelectObject(mem_dc, font_pre);
+        let mut right_edge = next_toggle_rc.left - 4;
+        let old_font = SelectObject(mem_dc, font_ctrl);
+        SetTextColor(mem_dc, COL_PAGER);
+
+        // Expand/collapse button (shown when >5 candidates exist or currently expanded).
+        if st.total_candidates > GRID_COLS || st.expanded {
+            let expand_rc = RECT {
+                left: (right_edge - 16).max(PAD_X + 18),
+                top: 2,
+                right: right_edge,
+                bottom: 20,
+            };
+            next_expand_rc = expand_rc;
+            let glyph = if st.expanded { "▴" } else { "▾" };
+            let mut gw: Vec<u16> = glyph.encode_utf16().collect();
+            let mut draw_rc = expand_rc;
+            DrawTextW(mem_dc, &mut gw, &mut draw_rc, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            right_edge = expand_rc.left - 2;
+        }
+
+        // Clickable pagination arrows.
+        if st.page > 0 || st.has_next_page {
+            let next_rc = RECT {
+                left: (right_edge - 14).max(PAD_X + 18),
+                top: 2,
+                right: right_edge,
+                bottom: 20,
+            };
+            if st.has_next_page {
+                next_next_rc = next_rc;
+                SetTextColor(mem_dc, COL_PAGER);
+            } else {
+                SetTextColor(mem_dc, COL_DIVIDER);
+            }
+            let mut nw: Vec<u16> = "›".encode_utf16().collect();
+            let mut drc = next_rc;
+            DrawTextW(mem_dc, &mut nw, &mut drc, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            right_edge = next_rc.left;
+
+            let prev_rc = RECT {
+                left: (right_edge - 14).max(PAD_X + 18),
+                top: 2,
+                right: right_edge,
+                bottom: 20,
+            };
+            if st.page > 0 {
+                next_prev_rc = prev_rc;
+                SetTextColor(mem_dc, COL_PAGER);
+            } else {
+                SetTextColor(mem_dc, COL_DIVIDER);
+            }
+            let mut pw: Vec<u16> = "‹".encode_utf16().collect();
+            let mut drc2 = prev_rc;
+            DrawTextW(mem_dc, &mut pw, &mut drc2, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            right_edge = prev_rc.left - 4;
+        }
+
+        // Preedit text.
+        SelectObject(mem_dc, font_pre);
         SetTextColor(mem_dc, COL_PREEDIT);
         let mut pre_rc = RECT {
             left: PAD_X + 18,
             top: 3,
-            right: (toggle_rc.left - 6).max(PAD_X + 20),
+            right: right_edge.max(PAD_X + 20),
             bottom: 20,
         };
         let mut pre_w: Vec<u16> = st.preedit.encode_utf16().collect();
-        DrawTextW(
-            mem_dc,
-            &mut pre_w,
-            &mut pre_rc,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-        );
+        DrawTextW(mem_dc, &mut pre_w, &mut pre_rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-        if st.page > 0 || st.has_next_page {
-            let pager = match (st.page > 0, st.has_next_page) {
-                (true, true) => "‹›",
-                (true, false) => "‹",
-                (false, true) => "›",
-                (false, false) => "",
-            };
-            SetTextColor(mem_dc, COL_PAGER);
-            let pw = measure_text_width(mem_dc, pager);
-            let mut pager_rc = RECT {
-                left: (toggle_rc.left - 6 - pw).max(PAD_X + 20),
-                top: 3,
-                right: toggle_rc.left - 4,
-                bottom: 20,
-            };
-            let mut pager_w: Vec<u16> = pager.encode_utf16().collect();
-            DrawTextW(
-                mem_dc,
-                &mut pager_w,
-                &mut pager_rc,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
-        }
-
-        // Bottom row: candidates with active highlight pill.
+        // Candidates (compact single row OR aligned 4×5 expanded grid).
         let pill_brush = CreateSolidBrush(COL_PILL_BG);
         let pill_pen = CreatePen(PS_SOLID, 1, COL_PILL_BG);
 
-        let mut cursor_x = PAD_X;
-        for (i, c) in st.candidates.iter().enumerate() {
-            let is_active = i == st.highlighted_index;
-            SelectObject(mem_dc, if is_active { font_cand_bold } else { font_cand });
-
-            let idx_str = format!("{}.", i + 1);
-            let idx_w = measure_text_width(mem_dc, &idx_str);
-            let txt_w = measure_text_width(mem_dc, &c.text);
-            let item_w = PILL_PAD_X + idx_w + 2 + txt_w + PILL_PAD_X;
-
-            if is_active {
-                SelectObject(mem_dc, pill_brush);
-                SelectObject(mem_dc, pill_pen);
-                let _ = RoundRect(mem_dc, cursor_x, 26, cursor_x + item_w, 47, 6, 6);
+        if st.expanded {
+            let mut col_w = [0i32; GRID_COLS];
+            for (i, c) in st.candidates.iter().enumerate() {
+                let col = i % GRID_COLS;
+                let is_active = i == st.highlighted_index;
+                SelectObject(mem_dc, if is_active { font_cand_bold } else { font_cand });
+                let idx_str = if i < 5 {
+                    format!("{}.", i + 1)
+                } else {
+                    String::new()
+                };
+                let iw = PILL_PAD_X
+                    + measure_text_width(mem_dc, &idx_str)
+                    + if idx_str.is_empty() { 0 } else { 2 }
+                    + measure_text_width(mem_dc, &c.text)
+                    + PILL_PAD_X;
+                col_w[col] = col_w[col].max(iw);
             }
 
-            SetTextColor(
-                mem_dc,
-                if is_active {
-                    COL_IDX_ACTIVE
-                } else {
-                    COL_IDX_NORMAL
-                },
-            );
-            let mut idx_rc = RECT {
-                left: cursor_x + PILL_PAD_X,
-                top: 26,
-                right: cursor_x + PILL_PAD_X + idx_w + 2,
-                bottom: 47,
-            };
-            let mut idx_u16: Vec<u16> = idx_str.encode_utf16().collect();
-            DrawTextW(
-                mem_dc,
-                &mut idx_u16,
-                &mut idx_rc,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
+            let mut col_x = [PAD_X; GRID_COLS];
+            for c in 1..GRID_COLS {
+                col_x[c] = col_x[c - 1] + col_w[c - 1] + ITEM_GAP;
+            }
 
-            SetTextColor(
-                mem_dc,
-                if is_active {
-                    COL_TEXT_ACTIVE
-                } else {
-                    COL_TEXT_NORMAL
-                },
-            );
-            let mut txt_rc = RECT {
-                left: cursor_x + PILL_PAD_X + idx_w + 2,
-                top: 26,
-                right: cursor_x + item_w - PILL_PAD_X + 2,
-                bottom: 47,
-            };
-            let mut txt_u16: Vec<u16> = c.text.encode_utf16().collect();
-            DrawTextW(
-                mem_dc,
-                &mut txt_u16,
-                &mut txt_rc,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
+            for (i, c) in st.candidates.iter().enumerate() {
+                let row = i / GRID_COLS;
+                let col = i % GRID_COLS;
+                let item_left = col_x[col];
+                let item_top = HEADER_HEIGHT + 2 + (row as i32) * (ROW_HEIGHT + ROW_GAP);
+                let item_rc = RECT {
+                    left: item_left,
+                    top: item_top,
+                    right: item_left + col_w[col],
+                    bottom: item_top + ROW_HEIGHT,
+                };
+                next_item_rects.push((item_rc, i));
 
-            cursor_x += item_w + ITEM_GAP;
+                let is_active = i == st.highlighted_index;
+                SelectObject(mem_dc, if is_active { font_cand_bold } else { font_cand });
+                if is_active {
+                    SelectObject(mem_dc, pill_brush);
+                    SelectObject(mem_dc, pill_pen);
+                    let _ = RoundRect(
+                        mem_dc,
+                        item_rc.left,
+                        item_rc.top,
+                        item_rc.right,
+                        item_rc.bottom,
+                        6,
+                        6,
+                    );
+                }
+
+                let mut text_left = item_rc.left + PILL_PAD_X;
+                if i < 5 {
+                    let idx_str = format!("{}.", i + 1);
+                    let idx_w = measure_text_width(mem_dc, &idx_str);
+                    SetTextColor(
+                        mem_dc,
+                        if is_active {
+                            COL_IDX_ACTIVE
+                        } else {
+                            COL_IDX_NORMAL
+                        },
+                    );
+                    let mut idx_rc = RECT {
+                        left: text_left,
+                        top: item_rc.top,
+                        right: text_left + idx_w + 2,
+                        bottom: item_rc.bottom,
+                    };
+                    let mut idx_u16: Vec<u16> = idx_str.encode_utf16().collect();
+                    DrawTextW(mem_dc, &mut idx_u16, &mut idx_rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                    text_left += idx_w + 2;
+                }
+
+                SetTextColor(
+                    mem_dc,
+                    if is_active {
+                        COL_TEXT_ACTIVE
+                    } else {
+                        COL_TEXT_NORMAL
+                    },
+                );
+                let mut txt_rc = RECT {
+                    left: text_left,
+                    top: item_rc.top,
+                    right: item_rc.right - PILL_PAD_X + 2,
+                    bottom: item_rc.bottom,
+                };
+                let mut txt_u16: Vec<u16> = c.text.encode_utf16().collect();
+                DrawTextW(mem_dc, &mut txt_u16, &mut txt_rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            }
+        } else {
+            let mut cursor_x = PAD_X;
+            for (i, c) in st.candidates.iter().enumerate() {
+                let is_active = i == st.highlighted_index;
+                SelectObject(mem_dc, if is_active { font_cand_bold } else { font_cand });
+
+                let idx_str = format!("{}.", i + 1);
+                let idx_w = measure_text_width(mem_dc, &idx_str);
+                let txt_w = measure_text_width(mem_dc, &c.text);
+                let item_w = PILL_PAD_X + idx_w + 2 + txt_w + PILL_PAD_X;
+                let item_rc = RECT {
+                    left: cursor_x,
+                    top: 26,
+                    right: cursor_x + item_w,
+                    bottom: 47,
+                };
+                next_item_rects.push((item_rc, i));
+
+                if is_active {
+                    SelectObject(mem_dc, pill_brush);
+                    SelectObject(mem_dc, pill_pen);
+                    let _ = RoundRect(
+                        mem_dc,
+                        item_rc.left,
+                        item_rc.top,
+                        item_rc.right,
+                        item_rc.bottom,
+                        6,
+                        6,
+                    );
+                }
+
+                SetTextColor(
+                    mem_dc,
+                    if is_active {
+                        COL_IDX_ACTIVE
+                    } else {
+                        COL_IDX_NORMAL
+                    },
+                );
+                let mut idx_rc = RECT {
+                    left: cursor_x + PILL_PAD_X,
+                    top: 26,
+                    right: cursor_x + PILL_PAD_X + idx_w + 2,
+                    bottom: 47,
+                };
+                let mut idx_u16: Vec<u16> = idx_str.encode_utf16().collect();
+                DrawTextW(mem_dc, &mut idx_u16, &mut idx_rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+                SetTextColor(
+                    mem_dc,
+                    if is_active {
+                        COL_TEXT_ACTIVE
+                    } else {
+                        COL_TEXT_NORMAL
+                    },
+                );
+                let mut txt_rc = RECT {
+                    left: cursor_x + PILL_PAD_X + idx_w + 2,
+                    top: 26,
+                    right: cursor_x + item_w - PILL_PAD_X + 2,
+                    bottom: 47,
+                };
+                let mut txt_u16: Vec<u16> = c.text.encode_utf16().collect();
+                DrawTextW(mem_dc, &mut txt_u16, &mut txt_rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+                cursor_x += item_w + ITEM_GAP;
+            }
         }
 
         SelectObject(mem_dc, old_font);
         let _ = DeleteObject(pill_brush);
         let _ = DeleteObject(pill_pen);
         let _ = DeleteObject(font_pre);
+        let _ = DeleteObject(font_ctrl);
         let _ = DeleteObject(font_cand);
         let _ = DeleteObject(font_cand_bold);
     }
+
+    // Store updated hit-test rects atomically.
+    UI_MODEL.with(|cell| {
+        if let Some(arc) = cell.borrow().as_ref() {
+            if let Ok(mut m) = arc.lock() {
+                m.popup_toggle_rect = next_toggle_rc;
+                m.popup_expand_rect = next_expand_rc;
+                m.popup_prev_rect = next_prev_rc;
+                m.popup_next_rect = next_next_rc;
+                m.popup_item_rects = next_item_rects;
+            }
+        }
+    });
 
     let _ = BitBlt(screen_hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
 
@@ -871,7 +1066,7 @@ unsafe extern "system" fn bar_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_SETCURSOR => {
             let mut pt = POINT::default();
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+            let _ = GetCursorPos(&mut pt);
             let mut wr = RECT::default();
             let _ = GetWindowRect(hwnd, &mut wr);
             let lx = pt.x - wr.left;
@@ -902,7 +1097,7 @@ unsafe extern "system" fn bar_wnd_proc(
                     0,
                     0,
                     0,
-                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOMOVE,
                 );
                 let _ = InvalidateRect(hwnd, None, false);
             } else {
@@ -912,10 +1107,9 @@ unsafe extern "system" fn bar_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            // Start drag only when grabbing the left brand area.
             if x < BAR_TOGGLE_LEFT {
                 let mut cursor = POINT::default();
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
+                let _ = GetCursorPos(&mut cursor);
                 let mut wr = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut wr);
                 BAR_DRAG.with(|d| {
@@ -942,7 +1136,7 @@ unsafe extern "system" fn bar_wnd_proc(
             });
             if let Some((start_c, start_w)) = drag {
                 let mut cur = POINT::default();
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cur);
+                let _ = GetCursorPos(&mut cur);
                 let nx = start_w.x + (cur.x - start_c.x);
                 let ny = start_w.y + (cur.y - start_c.y);
                 let _ = SetWindowPos(
@@ -969,9 +1163,9 @@ unsafe extern "system" fn bar_wnd_proc(
             } else {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 if (BAR_TOGGLE_LEFT..=BAR_TOGGLE_RIGHT).contains(&x) {
-                    trigger_toggle_mode();
+                    emit_action(UiAction::ToggleMode);
                 } else if x >= BAR_CLOSE_LEFT {
-                    trigger_quit();
+                    emit_action(UiAction::Quit);
                 }
             }
             LRESULT(0)
@@ -1017,7 +1211,6 @@ unsafe fn paint_status_bar(hwnd: HWND) {
 
     let _ = SetBkMode(mem_dc, TRANSPARENT);
 
-    // 1. Otter brand emblem + "小水獭" wordmark (drag handle).
     draw_otter_icon(mem_dc, 9, 6, 17);
 
     let brand_font = make_ui_font(12, FW_SEMIBOLD.0 as i32);
@@ -1030,20 +1223,13 @@ unsafe fn paint_status_bar(hwnd: HWND) {
         bottom: h,
     };
     let mut brand_w: Vec<u16> = "小水獭".encode_utf16().collect();
-    DrawTextW(
-        mem_dc,
-        &mut brand_w,
-        &mut brand_rc,
-        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-    );
+    DrawTextW(mem_dc, &mut brand_w, &mut brand_rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-    // Subtle divider before mode pill.
     let div_pen = CreatePen(PS_SOLID, 1, COL_DIVIDER);
     SelectObject(mem_dc, div_pen);
     let _ = MoveToEx(mem_dc, BAR_TOGGLE_LEFT - 5, 7, None);
     let _ = LineTo(mem_dc, BAR_TOGGLE_LEFT - 5, h - 7);
 
-    // 2. Clickable 中 / En mode toggle pill.
     let toggle_rc = RECT {
         left: BAR_TOGGLE_LEFT,
         top: 5,
@@ -1052,7 +1238,6 @@ unsafe fn paint_status_bar(hwnd: HWND) {
     };
     draw_mode_pill(mem_dc, toggle_rc, chinese_mode, 12);
 
-    // 3. Subtle close button (×).
     let close_font = make_ui_font(13, FW_NORMAL.0 as i32);
     SelectObject(mem_dc, close_font);
     SetTextColor(mem_dc, COL_CLOSE_TXT);
@@ -1063,12 +1248,7 @@ unsafe fn paint_status_bar(hwnd: HWND) {
         bottom: h,
     };
     let mut close_w: Vec<u16> = "×".encode_utf16().collect();
-    DrawTextW(
-        mem_dc,
-        &mut close_w,
-        &mut close_rc,
-        DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-    );
+    DrawTextW(mem_dc, &mut close_w, &mut close_rc, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
     let _ = BitBlt(screen_hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
 
