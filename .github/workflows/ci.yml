@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build Windows x64 release binaries (TSF DLL + Daemon + CLI)
+        run: cargo build --release --workspace
+
+      - name: Run M1 latency benchmark
+        run: cargo run --release -p lutra-cli -- --bench
+
+      - name: Upload Windows x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lutra-windows-x64
+          path: |
+            target/release/lutra_tsf.dll
+            target/release/lutra-daemon.exe
+            target/release/lutra-cli.exe

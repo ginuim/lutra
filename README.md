@@ -1,0 +1,72 @@
+# 小水獭输入法 (Lutra)
+
+100% 离线、隐私优先的 Windows 64 位中文输入法，纯 Rust 自研，内置轻量级字符级神经网络重排（GRU）与可选 ONNX (`ort`) 插件接口。
+
+专为金融、内网办公等对数据安全有严格要求的场景设计：
+
+- **零联网依赖**：Workspace 依赖树中不包含任何 HTTP/Socket 网络库，可通过 `Cargo.lock` 静态审计。
+- **双进程隔离架构**：借鉴小狼毫（Weasel）工程经验，将极薄的 TSF COM DLL（注入宿主进程）与单实例后台引擎/候选窗彻底分离，避免模型在多进程重复加载或崩溃拖垮办公软件。
+- **纯 CPU 离线神经重排**：内置纯 Rust 字符级 GRU 语言模型（支持共享前文隐状态批量打分、可加载外部训练权重），并预留 `--features onnx` 接入 INT8 量化外部模型。
+- **隐私无痕护栏**：支持敏感窗口/密码框无痕模式（关闭自学习与清空内存上下文），绝不记忆纯数字串。
+
+## 架构概览
+
+```text
+[Excel / Chrome / UWP / 业务终端]
+        │ 加载极薄 COM DLL
+        ▼
+  lutra-tsf.dll (x64, windows-rs)
+    · OnTestKeyDown 只读判定，不改状态
+    · 全 COM 回调 catch_unwind 兜底防崩溃
+    · 80ms 管道超时，后端离线瞬间退化为英文直通
+        │ Named Pipe (\\.\pipe\lutra-ime-v1, SDDL 放行 UWP/AppContainer)
+        ▼
+  lutra-daemon.exe (全机单实例)
+    · lutra-core: 拼音 DAG + 词典 + N-gram + 纯 Rust GRU 神经重排
+    · Per-Monitor DPI Aware V2 + 不抢焦点置顶候选窗 (WS_EX_NOACTIVATE)
+```
+
+## 目录结构
+
+- `crates/lutra-protocol`：前后端共享 IPC 协议（长度前缀 + bincode）。
+- `crates/lutra-core`：M1 核心引擎（拼音切分、词典、N-gram、纯 Rust GRU 神经重排、可选 ONNX 接口、隐私词典）。
+- `crates/lutra-cli`：命令行交互试打与逐键延迟压测工具。
+- `crates/lutra-daemon`：M2 Windows 64 位后台守护进程与候选悬浮窗。
+- `crates/lutra-tsf`：M2 Windows 64 位 TSF COM DLL（含 `IMMERSIVESUPPORT` 与 `SYSTRAYSUPPORT` 注册）。
+
+## 快速体验（M1 离线引擎与延迟压测）
+
+在 macOS / Linux / Windows 均可直接运行：
+
+```bash
+# 运行单元测试
+cargo test --workspace
+
+# 交互式试打
+cargo run --release -p lutra-cli
+
+# 运行逐键延迟压测 (P50 / P95 / P99)
+cargo run --release -p lutra-cli -- --bench
+```
+
+## Windows 64 位构建与注册（M2）
+
+在 Windows 64 位环境（或直接从 GitHub Actions Artifact 下载编译产物）：
+
+```powershell
+# 1. 编译 Release 产物
+cargo build --release --workspace
+
+# 2. 启动后台引擎守护进程
+.\target\release\lutra-daemon.exe
+
+# 3. 以管理员身份注册 64 位 TSF COM DLL
+regsvr32 .\target\release\lutra_tsf.dll
+
+# 卸载时执行：
+regsvr32 /u .\target\release\lutra_tsf.dll
+```
+
+## License
+
+MIT

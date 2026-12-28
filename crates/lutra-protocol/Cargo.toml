@@ -1,0 +1,11 @@
+[package]
+name = "lutra-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-network IPC protocol shared between lutra-tsf and lutra-daemon"
+
+[dependencies]
+serde.workspace = true
+bincode.workspace = true
+thiserror.workspace = true

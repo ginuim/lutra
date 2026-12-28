@@ -1,0 +1,630 @@
+# Lutra built-in starter dictionary (format: pinyin<TAB>word<TAB>freq)
+# Extendable at runtime with full open-source dictionaries (e.g., rime-ice) or domain lexicons.
+a	啊	80000
+a	阿	30000
+ai	爱	75000
+an	安	60000
+an	按	50000
+an quan	安全	92000
+ba	把	90000
+ba	吧	70000
+bai	白	55000
+ban	办	60000
+ban	版	50000
+ban gong	办公	82000
+bang	帮	65000
+bao	报	72000
+bao	保	70000
+bao	包	60000
+bao gao	报告	85000
+bao xian	保险	78000
+bao zheng	保证	74000
+bei	被	85000
+bei	北	60000
+bei jing	北京	90000
+ben	本	78000
+bi	比	75000
+bi	笔	45000
+bian	变	65000
+bian	编	50000
+biao	表	70000
+bie	别	60000
+bing	并	68000
+bu	不	180000
+bu men	部门	80000
+bu yao	不要	82000
+cai	才	78000
+cai	财	50000
+cai wu	财务	76000
+can	参	55000
+cao	操	48000
+cao zuo	操作	81000
+ce	测	58000
+ce shi	测试	86000
+cha	查	68000
+cha kan	查看	78000
+chan	产	66000
+chan pin	产品	88000
+chang	长	75000
+chang	常	70000
+cheng	成	82000
+cheng	程	65000
+cheng xu	程序	84000
+chi	吃	60000
+chu	出	88000
+chu	处	65000
+chu li	处理	86000
+chuan	传	58000
+chuang	创	55000
+ci	次	72000
+ci	词	58000
+ci ku	词库	75000
+cong	从	85000
+cun	存	62000
+cuo	错	65000
+cuo wu	错误	82000
+da	大	130000
+da	打	75000
+da jia	大家	92000
+da zi	打字	82000
+dai	带	68000
+dai	代	66000
+dai ma	代码	89000
+dan	但	90000
+dan	单	68000
+dan shi	但是	91000
+dang	当	82000
+dao	到	120000
+dao	道	72000
+de	的	350000
+de	得	95000
+de	地	85000
+deng	等	75000
+di	第	82000
+di	地	80000
+di	低	55000
+dian	点	82000
+dian	电	75000
+dian nao	电脑	85000
+ding	定	75000
+dong	动	72000
+dou	都	125000
+du	读	60000
+du	度	68000
+duan	端	62000
+dui	对	110000
+duo	多	110000
+e	额	45000
+er	而	85000
+er	二	70000
+fa	发	92000
+fa	法	82000
+fa bu	发布	84000
+fan	反	65000
+fan	返	55000
+fang	方	85000
+fang	放	68000
+fang an	方案	86000
+fang fa	方法	84000
+fei	非	68000
+fei chang	非常	90000
+fen	分	88000
+fen xi	分析	85000
+feng	风	68000
+feng xian	风险	86000
+fu	服	72000
+fu	付	58000
+fu wu	服务	88000
+gai	该	78000
+gai	改	68000
+gan	感	68000
+gan xie	感谢	86000
+gao	高	85000
+gao	告	62000
+ge	个	160000
+ge	各	72000
+gei	给	98000
+gen	跟	70000
+gen	根	68000
+gen ju	根据	85000
+geng	更	88000
+gong	工	85000
+gong	公	82000
+gong	功	70000
+gong si	公司	95000
+gong zuo	工作	94000
+gong neng	功能	86000
+gou	够	65000
+gou	构	60000
+gu	股	58000
+guan	关	82000
+guan	管	75000
+guan li	管理	89000
+gui	规	66000
+gui ze	规则	80000
+guo	国	100000
+guo	过	115000
+hai	还	110000
+han	汉	60000
+han zi	汉字	82000
+hang	行	80000
+hao	好	125000
+hao	号	75000
+he	和	165000
+he	合	78000
+he gui	合规	84000
+he zuo	合作	83000
+hen	很	120000
+hen hao	很好	88000
+hou	后	115000
+hu	互	62000
+hu	户	65000
+hua	化	75000
+hua	话	78000
+huan	换	66000
+huan	环	60000
+huan jing	环境	84000
+hui	会	135000
+hui	回	85000
+hui yi	会议	85000
+huo	或	80000
+huo	获	62000
+ji	机	88000
+ji	级	72000
+ji	计	75000
+ji	记	68000
+ji	及	78000
+ji	基	68000
+ji shu	技术	90000
+ji gou	机构	85000
+jia	加	85000
+jia	家	92000
+jia	价	70000
+jia gou	架构	86000
+jian	见	75000
+jian	建	76000
+jian	件	74000
+jian	简	65000
+jian yi	建议	86000
+jiang	将	88000
+jiao	交	78000
+jiao	教	65000
+jiao yi	交易	86000
+jie	接	78000
+jie	结	76000
+jie	解	72000
+jie guo	结果	88000
+jie jue	解决	87000
+jie kou	接口	84000
+jin	进	88000
+jin	金	78000
+jin	今	75000
+jin rong	金融	90000
+jin rong ji gou	金融机构	92000
+jin tian	今天	95000
+jing	经	92000
+jing	精	62000
+jiu	就	155000
+ju	据	78000
+ju	局	65000
+jue	决	72000
+kai	开	98000
+kai fa	开发	90000
+kai shi	开始	91000
+kan	看	105000
+kao	考	62000
+ke	可	130000
+ke	客	72000
+ke	科	68000
+ke yi	可以	120000
+ke hu	客户	89000
+kong	空	68000
+kong	控	65000
+kou	口	70000
+ku	库	66000
+kuai	快	82000
+kuai su	快速	84000
+lai	来	135000
+lao	老	72000
+le	了	240000
+lei	类	70000
+li	里	98000
+li	理	85000
+li	离	65000
+li	力	78000
+li xian	离线	85000
+lian	连	68000
+lian	联	66000
+liang	两	82000
+liang	量	74000
+liao	聊	58000
+lie	列	65000
+lin	临	55000
+ling	领	65000
+liu	流	72000
+liu cheng	流程	85000
+lu	录	62000
+lu	路	70000
+lun	论	62000
+luo	落	62000
+luo di	落地	83000
+ma	吗	88000
+ma	码	68000
+mai	买	68000
+man	慢	60000
+mang	忙	58000
+mao	毛	52000
+me	么	95000
+mei	没	115000
+mei	每	78000
+mei you	没有	110000
+men	们	120000
+men	门	72000
+mi	密	66000
+mi ma	密码	82000
+mian	面	88000
+ming	明	80000
+ming	名	76000
+ming tian	明天	88000
+mo	模	74000
+mo xing	模型	88000
+mo shi	模式	84000
+mu	目	78000
+mu qian	目前	88000
+na	那	105000
+na	拿	66000
+nai	耐	50000
+nan	难	70000
+nan du	难度	80000
+nei	内	86000
+nei rong	内容	88000
+nei wang	内网	84000
+neng	能	125000
+ni	你	155000
+ni hao	你好	98000
+ni men	你们	90000
+nian	年	105000
+ning	宁	50000
+nu	努	52000
+pa	怕	58000
+pai	排	66000
+pan	判	60000
+pang	旁	52000
+pao	跑	62000
+pei	配	72000
+pei zhi	配置	86000
+peng	朋	62000
+peng you	朋友	84000
+pi	批	60000
+pian	片	62000
+pin	品	72000
+pin	拼	62000
+pin yin	拼音	88000
+ping	平	76000
+ping	评	64000
+ping tai	平台	86000
+po	破	55000
+pu	普	60000
+qi	起	95000
+qi	其	90000
+qi	企	72000
+qi	期	75000
+qi ye	企业	88000
+qian	前	95000
+qian	签	62000
+qian	钱	72000
+qian ming	签名	82000
+qiang	强	72000
+qie	切	65000
+qie huan	切换	82000
+qin	亲	58000
+qing	请	88000
+qing	清	70000
+qing	情	76000
+qing kuang	情况	88000
+qiu	求	72000
+qu	去	105000
+qu	区	72000
+qu	取	70000
+quan	全	92000
+quan	权	72000
+quan xian	权限	84000
+que	确	76000
+que ren	确认	86000
+ran	然	85000
+ran hou	然后	92000
+rang	让	95000
+re	热	65000
+ren	人	145000
+ren	认	78000
+ren wu	任务	86000
+ri	日	85000
+rong	融	68000
+rong	容	72000
+ru	如	98000
+ru	入	82000
+ru guo	如果	105000
+ruan	软	68000
+ruan jian	软件	88000
+san	三	80000
+sao	扫	55000
+se	色	65000
+sha	沙	55000
+sha xiang	沙箱	78000
+shan	删	62000
+shang	上	135000
+shang	商	70000
+shao	少	72000
+she	设	78000
+she ji	设计	88000
+shen	什	98000
+shen	申	65000
+shen	审	68000
+shen	神	68000
+shen me	什么	115000
+shen jing	神经	82000
+shen jing wang luo	神经网络	92000
+sheng	生	88000
+sheng	升	65000
+sheng	声	65000
+shi	是	280000
+shi	时	115000
+shi	实	90000
+shi	事	92000
+shi	使	85000
+shi	市	78000
+shi	式	75000
+shi jian	时间	98000
+shi yong	使用	94000
+shi xian	实现	90000
+shou	手	85000
+shou	收	78000
+shou	首	72000
+shu	数	92000
+shu	输	78000
+shu	书	70000
+shu ju	数据	95000
+shu ru	输入	89000
+shu ru fa	输入法	95000
+shua	刷	55000
+shuang	双	68000
+shui	水	75000
+shui ta	水獭	82000
+shun	顺	62000
+shuo	说	115000
+si	思	68000
+si	司	72000
+si	四	72000
+si	私	64000
+song	送	68000
+su	速	72000
+su du	速度	86000
+suan	算	76000
+suan fa	算法	86000
+sui	随	65000
+suo	所	92000
+suo	锁	60000
+suo yi	所以	96000
+ta	他	120000
+ta	它	85000
+ta	她	85000
+ta	獭	52000
+tai	太	85000
+tai	台	75000
+tan	谈	64000
+tao	套	66000
+te	特	75000
+ti	提	88000
+ti	体	82000
+ti	题	78000
+ti yan	体验	86000
+tian	天	95000
+tiao	条	76000
+tiao	调	72000
+tie	贴	55000
+ting	听	72000
+ting	停	64000
+tong	同	92000
+tong	通	88000
+tong	统	76000
+tong guo	通过	92000
+tong bu	同步	84000
+tou	头	75000
+tou	投	68000
+tu	图	76000
+tuan	团	68000
+tuan dui	团队	86000
+tui	推	72000
+tui li	推理	84000
+tuo	拖	55000
+wai	外	82000
+wan	完	85000
+wan	万	78000
+wan cheng	完成	90000
+wang	网	86000
+wang	往	68000
+wang luo	网络	88000
+wei	为	145000
+wei	位	82000
+wei	微	68000
+wei	维	65000
+wei ruan	微软	84000
+wen	文	95000
+wen	问	90000
+wen	稳	65000
+wen ti	问题	98000
+wen jian	文件	92000
+wen dang	文档	88000
+wo	我	220000
+wo men	我们	130000
+wu	无	88000
+wu	务	78000
+wu	物	75000
+wu	五	72000
+xi	系	88000
+xi	西	72000
+xi	息	72000
+xi	细	65000
+xi tong	系统	96000
+xi an	西安	86000
+xi huan	喜欢	88000
+xia	下	118000
+xian	先	92000
+xian	现	95000
+xian	线	78000
+xian	限	72000
+xian zai	现在	105000
+xiang	想	105000
+xiang	向	85000
+xiang	项	78000
+xiang	相	85000
+xiang mu	项目	92000
+xiao	小	115000
+xiao	效	76000
+xiao	消	74000
+xiao shui ta	小水獭	90000
+xiao xi	消息	86000
+xiao lv	效率	85000
+xie	写	88000
+xie	些	92000
+xie	协	68000
+xie	谢	72000
+xie xie	谢谢	92000
+xin	新	98000
+xin	信	88000
+xin	心	88000
+xin xi	信息	92000
+xing	行	92000
+xing	性	88000
+xing	型	74000
+xing neng	性能	88000
+xiu	修	72000
+xiu gai	修改	86000
+xu	需	85000
+xu	许	68000
+xu	序	68000
+xu yao	需要	102000
+xuan	选	82000
+xuan ze	选择	88000
+xue	学	88000
+xue xi	学习	90000
+xun	训	64000
+xun lian	训练	84000
+ya	压	65000
+yan	研	74000
+yan	验	72000
+yan	言	72000
+yan	延	64000
+yan chi	延迟	85000
+yan zheng	验证	86000
+yang	样	92000
+yao	要	150000
+ye	也	125000
+ye	业	88000
+ye	页	72000
+ye wu	业务	92000
+yi	一	260000
+yi	以	130000
+yi	已	95000
+yi	意	85000
+yi	移	65000
+yi ge	一个	125000
+yi jing	已经	105000
+yi qi	一起	90000
+yin	因	90000
+yin	音	76000
+yin	引	72000
+yin	隐	68000
+yin	银	72000
+yin wei	因为	96000
+yin si	隐私	88000
+yin qing	引擎	86000
+yin hang	银行	88000
+ying	应	88000
+ying	英	70000
+ying	影	70000
+ying yong	应用	90000
+yong	用	125000
+yong hu	用户	94000
+you	有	210000
+you	又	85000
+you	优	74000
+you	右	66000
+you hua	优化	88000
+yu	与	95000
+yu	于	92000
+yu	语	78000
+yu	预	70000
+yu yan	语言	86000
+yu liao	语料	80000
+yuan	元	75000
+yuan	原	80000
+yuan	员	76000
+yuan	源	74000
+yue	月	85000
+yue	越	76000
+yun	运	78000
+yun	云	72000
+yun xing	运行	88000
+zai	在	210000
+zai	再	88000
+zan	暂	60000
+zao	造	65000
+ze	则	72000
+zen	怎	82000
+zen me	怎么	98000
+zeng	增	72000
+zhan	展	74000
+zhan	占	65000
+zhang	张	72000
+zhang	账	68000
+zhao	找	82000
+zhe	这	180000
+zhe	着	110000
+zhe ge	这个	118000
+zhen	真	85000
+zheng	正	92000
+zheng	整	78000
+zheng	证	76000
+zheng chang	正常	86000
+zhi	之	98000
+zhi	只	95000
+zhi	知	85000
+zhi	直	82000
+zhi	制	78000
+zhi	支	78000
+zhi	指	78000
+zhi	值	74000
+zhi chi	支持	92000
+zhi dao	知道	96000
+zhong	中	145000
+zhong	重	88000
+zhong	种	85000
+zhong wen	中文	94000
+zhong pai	重排	82000
+zhou	周	74000
+zhu	主	90000
+zhu	注	76000
+zhu	助	68000
+zhu ce	注册	84000
+zhuan	转	74000
+zhuan	专	72000
+zhuang	装	72000
+zhuang	状	70000
+zhuang tai	状态	86000
+zhun	准	76000
+zhun que	准确	85000
+zi	自	105000
+zi	字	88000
+zi	资	78000
+zi	子	88000
+zi ji	自己	105000
+zi yan	自研	84000
+zong	总	82000
+zou	走	78000
+zu	组	78000
+zui	最	105000
+zui hou	最后	92000
+zuo	做	105000
+zuo	作	95000
+zuo	左	66000

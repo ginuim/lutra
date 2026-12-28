@@ -1,0 +1,17 @@
+[package]
+name = "lutra-tsf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin 64-bit Windows TSF COM DLL frontend for Lutra IME"
+
+[lib]
+name = "lutra_tsf"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+lutra-protocol = { path = "../lutra-protocol" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+windows-core = "0.58"
