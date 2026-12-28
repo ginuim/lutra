@@ -80,8 +80,9 @@ cargo run --release -p lutra-cli -- --bench
 适合没有管理员权限的办公电脑，下载 [Releases](https://github.com/ginuim/lutra/releases) 或 Actions 中的 `lutra-windows-x64-portable.zip` 解压后：
 
 1. 直接双击 **`start-portable.bat`**（或命令行执行 `lutra-daemon.exe --portable`）；
-2. 切到记事本 / 浏览器 / 聊天窗口直接打拼音即可体验（自带 55 万词离线词库 + 纯 Rust GRU 神经重排）；
-3. **轻按 `Shift` 键**切换中文 / 英文模式，关闭黑色控制台窗口即干净退出，不改注册表、不留残留。
+2. 切到记事本 / 浏览器 / 聊天窗口直接打拼音即可体验（自带 55 万词离线词库）；
+3. **点击右下角悬浮品牌条（或候选栏右上角）的 `中 / En` 按钮**切换中英文，默认**不拦截 `Shift` 键**，避免与微信输入法等其它输入法冲突；拖拽左侧「小水獭」徽标可移动状态条位置，点右侧 `×` 或关闭控制台即彻底退出。
+   - 如确需轻按 `Shift` 切换，可加参数：`lutra-daemon.exe --portable --shift-toggle`。
 
 ### 方式二：正式 TSF 输入法模式（需管理员权限）
 

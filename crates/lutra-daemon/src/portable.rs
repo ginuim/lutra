@@ -1,26 +1,23 @@
 //! Zero-admin, registry-free portable preview mode (`lutra-daemon --portable`).
 //!
 //! Uses a user-mode low-level keyboard hook (`WH_KEYBOARD_LL`) combined with
-//! `SendInput(KEYEVENTF_UNICODE)` and the existing non-activating candidate window.
+//! `SendInput(KEYEVENTF_UNICODE)`, the compact candidate popup, and the
+//! floating draggable brand status bar (`[otter] 小水獭 | 中/En | ×`).
 //!
-//! Why this exists:
-//! - Windows TSF registration writes to `HKLM\SOFTWARE\Microsoft\CTF\TIP` and
-//!   requires Administrator privileges.
-//! - In locked-down financial environments where users have no admin rights,
-//!   `--portable` allows immediate hands-on feasibility testing in Notepad,
-//!   browsers, and standard office apps with zero installation.
-//!
-//! Controls:
-//! - Tap Left/Right Shift (without pressing other keys): toggle Chinese / English
-//! - Standard typing (`a-z`, `1-5`, Space, `-`/`=`, Backspace, Enter, Esc)
-//! - `Ctrl+C` in console (or close console window): cleanly unhook & exit
+//! Note on Shift conflicts:
+//! - Solo `Shift` tap toggle is **OFF by default** so it never fights WeChat IME
+//!   or other installed IMEs. Switch CN/EN by clicking the `中`/`En` pill on
+//!   either the floating status bar or the candidate popup (zero focus steal).
+//! - Pass `--shift-toggle` if you explicitly want solo-Shift toggling.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use lutra_core::LutraEngine;
 use lutra_protocol::{CaretRect, Modifiers};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyboardState, SendInput, ToUnicode, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_LSHIFT, VK_MENU,
@@ -28,9 +25,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
-    GetWindowRect, GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, GUITHREADINFO, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetWindowRect, GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, GUITHREADINFO, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::candidate_window::CandidateWindowHandle;
@@ -40,10 +37,12 @@ use crate::pipe_server::load_daemon_engine;
 /// injected Unicode characters are never re-intercepted by the hook.
 const LUTRA_INJECTED_TAG: usize = 0x4C54_5241; // "LTRA"
 
+const WM_PORTABLE_TOGGLE_MODE: u32 = WM_APP + 10;
+
 struct PortableState {
     engine: LutraEngine,
     ui: CandidateWindowHandle,
-    /// Tracks whether Shift was pressed alone (for Shift-tap CN/EN toggle).
+    shift_toggle_enabled: bool,
     shift_solo_pending: bool,
     last_foreground: isize,
 }
@@ -54,18 +53,42 @@ thread_local! {
 }
 
 pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
+    let shift_toggle_enabled = std::env::args().any(|a| a == "--shift-toggle");
     let engine = load_daemon_engine();
+
     println!("============================================================");
     println!("  小水獭输入法 (Lutra) — 免管理员绿色体验模式 (--portable)");
     println!("  已加载离线词库: {} 条", engine.dict_entry_count());
-    println!("  当前模式: 中文拼音  |  轻按 Shift 切换中/英文");
-    println!("  直接切到记事本 / 浏览器 / 聊天框打字即可体验；关闭本窗口退出。");
+    println!("  中/英文切换: 点击右下角状态条或候选栏上的 [中 / En] 按钮");
+    if shift_toggle_enabled {
+        println!("  已启用 --shift-toggle (轻按 Shift 也可切换)");
+    } else {
+        println!("  默认不拦截 Shift 键，避免与微信输入法等其它输入法冲突");
+    }
+    println!("  关闭状态条右侧 [×] 或本控制台窗口即可干净退出。");
     println!("============================================================");
+
+    let hook_thread_id = unsafe { GetCurrentThreadId() };
+    let on_toggle = Arc::new(move || unsafe {
+        let _ = PostThreadMessageW(
+            hook_thread_id,
+            WM_PORTABLE_TOGGLE_MODE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    });
+    let on_quit = Arc::new(move || unsafe {
+        let _ = PostThreadMessageW(hook_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+    });
+
+    ui.set_chinese_mode(true);
+    ui.enable_status_bar(on_toggle, on_quit);
 
     PORTABLE_STATE.with(|cell| {
         *cell.borrow_mut() = Some(PortableState {
             engine,
             ui,
+            shift_toggle_enabled,
             shift_solo_pending: false,
             last_foreground: 0,
         });
@@ -81,6 +104,10 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_PORTABLE_TOGGLE_MODE {
+                toggle_chinese_mode();
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -89,6 +116,23 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn toggle_chinese_mode() {
+    PORTABLE_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            let next_mode = !st.engine.is_chinese_mode();
+            st.engine.set_chinese_mode(next_mode);
+            st.ui.set_chinese_mode(next_mode);
+            if !next_mode {
+                st.ui.hide();
+            }
+            println!(
+                "[Lutra] 切换为: {}",
+                if next_mode { "中文拼音" } else { "英文直通" }
+            );
+        }
+    });
 }
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -125,32 +169,32 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             st.engine.clear_context();
         }
 
-        // Track tap-Shift for CN/EN mode toggle.
+        // Only handle solo-Shift tap if explicitly opted in via --shift-toggle.
         if is_shift {
-            match msg {
-                WM_KEYDOWN | WM_SYSKEYDOWN => {
-                    if !st.engine.is_composing() {
-                        st.shift_solo_pending = true;
+            if st.shift_toggle_enabled {
+                match msg {
+                    WM_KEYDOWN | WM_SYSKEYDOWN => {
+                        if !st.engine.is_composing() {
+                            st.shift_solo_pending = true;
+                        }
                     }
-                }
-                WM_KEYUP | WM_SYSKEYUP => {
-                    if st.shift_solo_pending {
-                        st.shift_solo_pending = false;
-                        let next_mode = !st.engine.is_chinese_mode();
-                        st.engine.set_chinese_mode(next_mode);
-                        st.ui.hide();
-                        println!(
-                            "[Lutra] 切换为: {}",
-                            if next_mode { "中文拼音" } else { "英文直通" }
-                        );
+                    WM_KEYUP | WM_SYSKEYUP => {
+                        if st.shift_solo_pending {
+                            st.shift_solo_pending = false;
+                            let next_mode = !st.engine.is_chinese_mode();
+                            st.engine.set_chinese_mode(next_mode);
+                            st.ui.set_chinese_mode(next_mode);
+                            if !next_mode {
+                                st.ui.hide();
+                            }
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
             return false;
         }
 
-        // Any other key cancels pending solo Shift tap.
         st.shift_solo_pending = false;
 
         if msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN {
@@ -201,7 +245,6 @@ unsafe fn vk_to_ascii(vk_code: u16, scan_code: u32) -> Option<char> {
     if GetKeyboardState(&mut key_state).is_err() {
         return None;
     }
-    // Reflect live async Shift state because GetKeyboardState inside LL hooks can lag.
     if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
         key_state[VK_SHIFT.0 as usize] = 0x80;
     } else {
@@ -216,7 +259,6 @@ unsafe fn vk_to_ascii(vk_code: u16, scan_code: u32) -> Option<char> {
     }
 }
 
-/// Best-effort caret lookup for the foreground window without TSF injection.
 unsafe fn query_foreground_caret(fg: HWND) -> Option<CaretRect> {
     if fg.0.is_null() {
         return None;
@@ -252,8 +294,6 @@ unsafe fn query_foreground_caret(fg: HWND) -> Option<CaretRect> {
         }
     }
 
-    // Fallback for apps (Chrome / Electron) that do not expose Win32 carets:
-    // anchor near the lower-center of the active foreground window.
     let mut win_rc = RECT::default();
     if GetWindowRect(fg, &mut win_rc).is_ok() {
         let cx = (win_rc.left + win_rc.right) / 2 - 140;
@@ -269,7 +309,6 @@ unsafe fn query_foreground_caret(fg: HWND) -> Option<CaretRect> {
     None
 }
 
-/// Inject UTF-16 Unicode text directly into the focused window.
 unsafe fn send_unicode_text(text: &str) {
     let units: Vec<u16> = text.encode_utf16().collect();
     if units.is_empty() {
