@@ -27,8 +27,8 @@ use windows::Win32::Graphics::Gdi::{
     ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
     ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
-    FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    FF_DONTCARE, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1026,20 +1026,20 @@ unsafe fn compute_popup_card_size(hwnd: HWND, state: &CandidateState, scale: f32
         1
     };
 
+    SelectObject(hdc, font_cand_bold);
+    let idx_slot_w = ["1.", "2.", "3.", "4.", "5."]
+        .iter()
+        .map(|s| measure_text_width(hdc, s))
+        .max()
+        .unwrap_or(14);
+
     if state.expanded {
         let mut col_w = [0i32; GRID_COLS];
         for (i, c) in state.candidates.iter().enumerate() {
             let col = i % GRID_COLS;
-            let is_active = i == state.highlighted_index;
-            SelectObject(hdc, if is_active { font_cand_bold } else { font_cand });
-            // Always reserve space for the column's 1..5 index label so columns never jump
-            // when the active row moves up/down.
-            let idx_str = format!("{}.", col + 1);
-            let w = pill_pad_x
-                + measure_text_width(hdc, &idx_str)
-                + idx_gap
-                + measure_text_width(hdc, &c.text)
-                + pill_pad_x;
+            // Measure every cell with the same bold font & fixed digit gutter so
+            // window width and columns NEVER shift when moving highlight up/down/left/right.
+            let w = pill_pad_x + idx_slot_w + idx_gap + measure_text_width(hdc, &c.text) + pill_pad_x;
             col_w[col] = col_w[col].max(w);
         }
         max_row_w = col_w.iter().sum::<i32>() + (GRID_COLS.saturating_sub(1) as i32) * item_gap;
@@ -1048,8 +1048,6 @@ unsafe fn compute_popup_card_size(hwnd: HWND, state: &CandidateState, scale: f32
             if i > 0 {
                 max_row_w += item_gap;
             }
-            let is_active = i == state.highlighted_index;
-            SelectObject(hdc, if is_active { font_cand_bold } else { font_cand });
             let idx_str = format!("{}.", i + 1);
             max_row_w += pill_pad_x
                 + measure_text_width(hdc, &idx_str)
@@ -1367,18 +1365,20 @@ unsafe fn refresh_popup(hwnd: HWND, reposition: bool) {
     let min_item_w = spx(46.0, scale);
 
     let mut next_item_rects: Vec<(RECT, usize)> = Vec::new();
-    let old_meas = SelectObject(mask.hdc, font_cand);
+    let old_meas = SelectObject(mask.hdc, font_cand_bold);
+    let idx_slot_w = ["1.", "2.", "3.", "4.", "5."]
+        .iter()
+        .map(|s| measure_text_width(mask.hdc, s))
+        .max()
+        .unwrap_or(14);
 
     if state.expanded {
         let active_row = state.highlighted_index / GRID_COLS;
         let mut col_w = [0i32; GRID_COLS];
         for (i, c) in state.candidates.iter().enumerate() {
             let col = i % GRID_COLS;
-            let is_active = i == state.highlighted_index;
-            SelectObject(mask.hdc, if is_active { font_cand_bold } else { font_cand });
-            let idx_str = format!("{}.", col + 1);
             let iw = pill_pad_x
-                + measure_text_width(mask.hdc, &idx_str)
+                + idx_slot_w
                 + idx_gap
                 + measure_text_width(mask.hdc, &c.text)
                 + pill_pad_x;
@@ -1415,6 +1415,7 @@ unsafe fn refresh_popup(hwnd: HWND, reposition: bool) {
                 is_active,
                 is_hovered,
                 if row == active_row { Some(col + 1) } else { None },
+                Some(idx_slot_w),
                 &c.text,
                 if is_active { font_cand_bold } else { font_cand },
                 pill_pad_x,
@@ -1425,10 +1426,6 @@ unsafe fn refresh_popup(hwnd: HWND, reposition: bool) {
     } else {
         let mut item_widths: Vec<i32> = Vec::with_capacity(state.candidates.len());
         for (i, c) in state.candidates.iter().enumerate() {
-            let is_active = i == state.highlighted_index;
-            let font = if is_active { font_cand_bold } else { font_cand };
-            SelectObject(mask.hdc, font);
-
             let idx_str = format!("{}.", i + 1);
             let idx_w = measure_text_width(mask.hdc, &idx_str);
             let txt_w = measure_text_width(mask.hdc, &c.text);
@@ -1458,6 +1455,7 @@ unsafe fn refresh_popup(hwnd: HWND, reposition: bool) {
                 is_active,
                 is_hovered,
                 Some(i + 1),
+                None,
                 &c.text,
                 font,
                 pill_pad_x,
@@ -1502,6 +1500,7 @@ unsafe fn draw_candidate_pill(
     is_active: bool,
     is_hovered: bool,
     display_idx: Option<usize>,
+    reserved_idx_slot_w: Option<i32>,
     text: &str,
     font: HFONT,
     pill_pad_x: i32,
@@ -1545,7 +1544,33 @@ unsafe fn draw_candidate_pill(
     }
 
     let mut text_left = item_rc.left + pill_pad_x;
-    if let Some(num) = display_idx {
+    if let Some(slot_w) = reserved_idx_slot_w {
+        if let Some(num) = display_idx {
+            let idx_str = format!("{num}.");
+            let idx_rc = RECT {
+                left: text_left,
+                top: item_rc.top,
+                right: (text_left + slot_w).min(item_rc.right - pill_pad_x),
+                bottom: item_rc.bottom,
+            };
+            draw_aa_text(
+                canvas,
+                mask,
+                &idx_str,
+                idx_rc,
+                font,
+                if is_active {
+                    theme::IDX_ACTIVE
+                } else {
+                    theme::IDX_NORMAL
+                },
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+            );
+        }
+        // Always advance past the reserved digit gutter on every row so candidate
+        // text stays locked in place when switching rows up/down.
+        text_left += slot_w + idx_gap;
+    } else if let Some(num) = display_idx {
         let idx_str = format!("{num}.");
         let old_f = SelectObject(mask.hdc, font);
         let idx_w = measure_text_width(mask.hdc, &idx_str);
@@ -1554,7 +1579,7 @@ unsafe fn draw_candidate_pill(
         let idx_rc = RECT {
             left: text_left,
             top: item_rc.top,
-            right: text_left + idx_w + 2,
+            right: (text_left + idx_w + 2).min(item_rc.right - pill_pad_x),
             bottom: item_rc.bottom,
         };
         draw_aa_text(

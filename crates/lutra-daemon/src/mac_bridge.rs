@@ -155,6 +155,16 @@ pub fn run_stdio_bridge() -> io::Result<()> {
                     &CandidateState::default(),
                 )?;
             }
+            "BREAK_PHRASE" => {
+                engine.break_phrase_chain();
+                write_state(
+                    &mut out,
+                    true,
+                    engine.is_chinese_mode(),
+                    None,
+                    &CandidateState::default(),
+                )?;
+            }
             _ => {
                 writeln!(out, "ERR\tunknown_command")?;
                 out.flush()?;

@@ -73,6 +73,13 @@ pub struct LutraEngine {
     highlighted_in_page: usize,
     /// True when candidate list is expanded into a multi-row grid.
     expanded: bool,
+    /// Accumulated `(pinyin_key, text)` pieces during a progressive multi-step commit
+    /// (e.g. `chendong` -> pick `陈`, then `董` => auto-learn `("chen dong", "陈董")`).
+    pending_phrase_pinyin: Vec<String>,
+    pending_phrase_text: String,
+    /// Last completed Chinese commit in the current unbroken typing flow, so adjacent
+    /// manual selections (e.g. `chen`->`陈` immediately followed by `dong`->`董`) also learn.
+    last_commit: Option<(String, String)>,
 }
 
 impl LutraEngine {
@@ -124,6 +131,9 @@ impl LutraEngine {
             page: 0,
             highlighted_in_page: 0,
             expanded: false,
+            pending_phrase_pinyin: Vec::new(),
+            pending_phrase_text: String::new(),
+            last_commit: None,
         }
     }
 
@@ -135,6 +145,7 @@ impl LutraEngine {
         self.chinese_mode = enabled;
         if !enabled {
             self.reset();
+            self.last_commit = None;
         }
     }
 
@@ -144,6 +155,11 @@ impl LutraEngine {
 
     pub fn set_sensitive_mode(&mut self, sensitive: bool) {
         self.user_dict.set_sensitive_mode(sensitive);
+        if sensitive {
+            self.pending_phrase_pinyin.clear();
+            self.pending_phrase_text.clear();
+            self.last_commit = None;
+        }
     }
 
     pub fn is_composing(&self) -> bool {
@@ -152,6 +168,12 @@ impl LutraEngine {
 
     pub fn clear_context(&mut self) {
         self.user_dict.clear_context();
+        self.last_commit = None;
+    }
+
+    /// Break consecutive commit phrase-pairing (call on non-Chinese navigation/punctuation keys).
+    pub fn break_phrase_chain(&mut self) {
+        self.last_commit = None;
     }
 
     pub fn reset(&mut self) {
@@ -161,6 +183,8 @@ impl LutraEngine {
         self.page = 0;
         self.highlighted_in_page = 0;
         self.expanded = false;
+        self.pending_phrase_pinyin.clear();
+        self.pending_phrase_text.clear();
     }
 
     /// Handle a solo `Shift` key tap (pressed and released without any chorded key):
@@ -170,6 +194,7 @@ impl LutraEngine {
         if self.is_composing() {
             let raw = std::mem::take(&mut self.raw_input);
             self.reset();
+            self.last_commit = None;
             self.chinese_mode = false;
             self.outcome(true, Some(raw))
         } else {
@@ -323,12 +348,14 @@ impl LutraEngine {
                     self.outcome(true, None)
                 } else {
                     self.reset();
+                    self.last_commit = None;
                     self.outcome(true, None)
                 }
             }
             vk::RETURN => {
                 let raw = std::mem::take(&mut self.raw_input);
                 self.reset();
+                self.last_commit = None;
                 self.outcome(true, Some(raw))
             }
             vk::SPACE => {
@@ -435,13 +462,18 @@ impl LutraEngine {
         let chosen = self.candidates.get(abs_idx).cloned();
         if let Some(cand) = chosen {
             self.user_dict.record_commit(&cand.pinyin_key, &cand.text);
-            let _ = self.user_dict.flush();
             if !cand.covers_all && cand.consumed_tokens > 0 {
                 let paths = segment_pinyin(&self.raw_input, 1);
                 if let Some(primary) = paths.first() {
                     let remaining =
                         consume_raw_prefix(&self.raw_input, primary, cand.consumed_tokens);
                     if !remaining.is_empty() {
+                        if !cand.pinyin_key.is_empty() && is_cjk_word(&cand.text) {
+                            self.pending_phrase_pinyin.push(cand.pinyin_key.clone());
+                            self.pending_phrase_text.push_str(&cand.text);
+                        }
+                        self.last_commit = None;
+                        let _ = self.user_dict.flush();
                         self.raw_input = remaining;
                         self.expanded = false;
                         self.recompute_candidates();
@@ -449,11 +481,50 @@ impl LutraEngine {
                     }
                 }
             }
+
+            // Finish composition: learn newly assembled user phrases!
+            if !self.pending_phrase_pinyin.is_empty() {
+                if !cand.pinyin_key.is_empty() && is_cjk_word(&cand.text) {
+                    self.pending_phrase_pinyin.push(cand.pinyin_key.clone());
+                    self.pending_phrase_text.push_str(&cand.text);
+                    let combined_py = self.pending_phrase_pinyin.join(" ");
+                    let combined_txt = self.pending_phrase_text.clone();
+                    let char_len = combined_txt.chars().count();
+                    if (2..=12).contains(&char_len) {
+                        // Explicitly composed multi-step phrase (e.g. `chendong` -> 陈 + 董):
+                        // give immediate strong weight so it surfaces at top next time.
+                        self.user_dict
+                            .record_user_phrase(&combined_py, &combined_txt, 2);
+                    }
+                }
+                self.last_commit = None;
+            } else if !cand.pinyin_key.is_empty() && is_cjk_word(&cand.text) {
+                // Consecutive manual selections without interrupting keys
+                // (e.g. `chen`->陈 immediately followed by `dong`->董 => `("chen dong", "陈董")`).
+                if let Some((prev_py, prev_txt)) = self.last_commit.take() {
+                    let combined_chars = prev_txt.chars().count() + cand.text.chars().count();
+                    if (2..=4).contains(&combined_chars) {
+                        let bi_py = format!("{prev_py} {}", cand.pinyin_key);
+                        let bi_txt = format!("{prev_txt}{}", cand.text);
+                        self.user_dict.record_user_phrase(&bi_py, &bi_txt, 1);
+                    }
+                }
+                if cand.text.chars().count() <= 3 {
+                    self.last_commit = Some((cand.pinyin_key.clone(), cand.text.clone()));
+                } else {
+                    self.last_commit = None;
+                }
+            } else {
+                self.last_commit = None;
+            }
+
+            let _ = self.user_dict.flush();
             self.reset();
             Some(cand.text)
         } else {
             let raw = std::mem::take(&mut self.raw_input);
             self.reset();
+            self.last_commit = None;
             if raw.is_empty() {
                 None
             } else {
@@ -547,8 +618,35 @@ impl LutraEngine {
             let norm = (tokens.len().max(1)) as f32;
             let all_full = tokens.iter().all(|t| t.is_full_syllable);
 
+            let exact_entries = self.dict.lookup_exact(tokens);
+            let top_dict_per_syl = exact_entries
+                .first()
+                .map(|e| e.log_prob / norm)
+                .unwrap_or(-5.0);
+
+            // 0) User-learned exact phrase recall (ensures custom phrases like "陈董"
+            // that are absent from or deep in the base dictionary always surface!).
+            for (word, _hits) in self.user_dict.lookup_exact(&full_key).into_iter().take(12) {
+                if seen.insert(word.clone()) {
+                    let boost = self.user_dict.boost_score(&full_key, &word);
+                    let dict_per_syl = exact_entries
+                        .iter()
+                        .find(|e| e.word == word)
+                        .map(|e| e.log_prob / norm)
+                        .unwrap_or(top_dict_per_syl - 0.25);
+                    pool.push(RankedCandidate {
+                        text: word,
+                        pinyin_key: full_key.clone(),
+                        covers_all: true,
+                        consumed_tokens: 0,
+                        base_score: dict_per_syl + boost + 1.5 + path_penalty,
+                        final_score: 0.0,
+                    });
+                }
+            }
+
             // 1) Whole-span exact match (normalized to per-syllable scale + whole-word bonus).
-            for entry in self.dict.lookup_exact(tokens).iter().take(36) {
+            for entry in exact_entries.iter().take(36) {
                 if seen.insert(entry.word.clone()) {
                     let boost = self.user_dict.boost_score(&entry.pinyin, &entry.word);
                     pool.push(RankedCandidate {
@@ -562,11 +660,32 @@ impl LutraEngine {
                 }
             }
 
-            // 2) Initial-only abbreviation match (e.g., "nh" -> "你好").
+            // 2) Initial-only abbreviation match (e.g., "nh" -> "你好", "cd" -> "陈董").
             // Only activate when the primary segmentation is NOT already a full-syllable
             // sequence, so valid inputs like `shui` or `woshishui` are never hijacked by
             // accidental abbreviations like `sh` -> `时候` or `wssh` -> `网上生活`.
             if !primary_is_full && tokens.len() >= 2 && tokens.iter().any(|t| !t.is_full_syllable) {
+                let abbr_key = tokens
+                    .iter()
+                    .filter_map(|t| t.text.chars().next())
+                    .map(|c| c.to_ascii_lowercase().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for (py_key, word, _hits) in
+                    self.user_dict.lookup_abbr(&abbr_key).into_iter().take(4)
+                {
+                    if seen.insert(word.clone()) {
+                        let boost = self.user_dict.boost_score(&py_key, &word);
+                        pool.push(RankedCandidate {
+                            text: word,
+                            pinyin_key: py_key,
+                            covers_all: true,
+                            consumed_tokens: 0,
+                            base_score: -5.2 + boost + 0.8 + path_penalty,
+                            final_score: 0.0,
+                        });
+                    }
+                }
                 for entry in self.dict.lookup_abbr(tokens).iter().take(8) {
                     if seen.insert(entry.word.clone()) {
                         let boost = self.user_dict.boost_score(&entry.pinyin, &entry.word);
@@ -644,6 +763,20 @@ impl LutraEngine {
         if primary.len() > 1 {
             let mut prefix_pool: Vec<RankedCandidate> = Vec::new();
             if primary.len() > 2 {
+                let p2_key = format!("{} {}", primary[0].text, primary[1].text);
+                for (word, _hits) in self.user_dict.lookup_exact(&p2_key).into_iter().take(4) {
+                    if seen.insert(word.clone()) {
+                        let boost = self.user_dict.boost_score(&p2_key, &word);
+                        prefix_pool.push(RankedCandidate {
+                            text: word,
+                            pinyin_key: p2_key.clone(),
+                            covers_all: false,
+                            consumed_tokens: 2,
+                            base_score: -5.0 + boost - 1.5,
+                            final_score: -5.0 + boost - 1.5,
+                        });
+                    }
+                }
                 for entry in self.dict.lookup_exact(&primary[..2]).iter().take(6) {
                     if seen.insert(entry.word.clone()) {
                         let boost = self.user_dict.boost_score(&entry.pinyin, &entry.word);
@@ -656,6 +789,24 @@ impl LutraEngine {
                             final_score: entry.log_prob + boost - 2.0,
                         });
                     }
+                }
+            }
+            for (word, _hits) in self
+                .user_dict
+                .lookup_exact(&primary[0].text)
+                .into_iter()
+                .take(6)
+            {
+                if seen.insert(word.clone()) {
+                    let boost = self.user_dict.boost_score(&primary[0].text, &word);
+                    prefix_pool.push(RankedCandidate {
+                        text: word,
+                        pinyin_key: primary[0].text.clone(),
+                        covers_all: false,
+                        consumed_tokens: 1,
+                        base_score: -5.0 + boost - 2.5,
+                        final_score: -5.0 + boost - 2.5,
+                    });
                 }
             }
             for entry in self
@@ -703,15 +854,35 @@ impl LutraEngine {
             for j in (i + 1)..=max_span {
                 let span = &tokens[i..j];
                 let exact = self.dict.lookup_exact(span);
-                let mut span_hits: Vec<(&str, f32)> = exact
+                let mut span_hits: Vec<(String, f32)> = exact
                     .iter()
                     .take(4)
                     .map(|e| {
                         // Prefer multi-character words over character-by-character splits.
                         let word_bonus = ((j - i) as f32 - 1.0) * 1.1;
-                        (e.word.as_str(), e.log_prob + word_bonus)
+                        let boost = self.user_dict.boost_score(&e.pinyin, &e.word);
+                        (e.word.clone(), e.log_prob + boost + word_bonus)
                     })
                     .collect();
+
+                // Inject user-learned phrases for this span so custom words (e.g. 陈董)
+                // also participate seamlessly inside full-sentence beam decoding.
+                if span.len() >= 2 {
+                    let span_key = span
+                        .iter()
+                        .map(|t| t.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let base_ref = exact.first().map(|e| e.log_prob).unwrap_or(-8.0);
+                    let word_bonus = ((j - i) as f32 - 1.0) * 1.1;
+                    for (uword, _hits) in self.user_dict.lookup_exact(&span_key).into_iter().take(2)
+                    {
+                        if !span_hits.iter().any(|(w, _)| w == &uword) {
+                            let boost = self.user_dict.boost_score(&span_key, &uword);
+                            span_hits.push((uword, base_ref + boost + word_bonus));
+                        }
+                    }
+                }
 
                 if span_hits.is_empty() && span.len() == 1 && !span[0].is_full_syllable {
                     // Graceful handling for trailing incomplete syllable.
@@ -727,10 +898,10 @@ impl LutraEngine {
                 }
 
                 if span_hits.is_empty() && span.len() == 1 {
-                    span_hits.push((span[0].text.as_str(), -12.0));
+                    span_hits.push((span[0].text.clone(), -12.0));
                 }
 
-                for (word, score) in span_hits {
+                for (word, score) in &span_hits {
                     for (prev_s, prev_score) in &prev_states {
                         let mut next_s = prev_s.clone();
                         next_s.push_str(word);
@@ -758,6 +929,11 @@ impl Default for LutraEngine {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// True when `word` contains at least one non-ASCII (CJK) character and no pure digits.
+fn is_cjk_word(word: &str) -> bool {
+    !word.is_empty() && word.chars().any(|c| !c.is_ascii())
 }
 
 /// Strip the leading `count` tokens (and any adjacent apostrophe separators) from `raw`.
@@ -950,5 +1126,104 @@ mod tests {
         let to_en = engine.handle_shift_tap();
         assert!(to_en.commit.is_none());
         assert!(!engine.is_chinese_mode());
+    }
+
+    #[test]
+    fn learns_and_recalls_user_coined_phrase_progressive_and_adjacent() {
+        let mut engine = LutraEngine::new();
+        // Mirror real rime-ice: "董" ranks below top-4 single chars for "dong",
+        // so beam search won't synthesize "陈董" until the user teaches it.
+        engine.dictionary_mut().load_tsv_str(
+            "chen\t陈\t5000\n\
+             dong\t东\t9000\n\
+             dong\t动\t8500\n\
+             dong\t懂\t8000\n\
+             dong\t冬\t7500\n\
+             dong\t洞\t7000\n\
+             dong\t董\t2000\n\
+             chen dong\t陈东\t8000\n\
+             wang\t王\t5000\n\
+             zong\t总\t9000\n\
+             zong\t综\t8500\n\
+             zong\t纵\t8000\n\
+             zong\t宗\t7500\n\
+             zong\t棕\t2000\n",
+            1.0,
+        );
+        engine.dictionary_mut().finalize();
+        let mods = Modifiers::default();
+
+        // Initially "陈董" is NOT in dictionary or beam candidates for "chendong".
+        let before = engine.query("chendong");
+        assert!(!before.iter().any(|c| c.text == "陈董"));
+        engine.reset();
+
+        // 1) User manually composes "陈董" progressively from "chendong":
+        // pick "陈" (partial prefix), then pick "董" (completes phrase).
+        for ch in "chendong".chars() {
+            engine.process_key(0, Some(ch), mods);
+        }
+        let chen_idx = engine
+            .candidates
+            .iter()
+            .position(|c| c.text == "陈")
+            .expect("expected 陈 in prefix fallback");
+        engine.page = chen_idx / PAGE_SIZE;
+        engine.highlighted_in_page = chen_idx % PAGE_SIZE;
+        let out1 = engine.process_key(vk::SPACE, Some(' '), mods);
+        assert_eq!(out1.commit.as_deref(), Some("陈"));
+        assert_eq!(engine.raw_input, "dong");
+
+        let dong_idx = engine
+            .candidates
+            .iter()
+            .position(|c| c.text == "董")
+            .expect("expected 董 for remaining pinyin");
+        engine.page = dong_idx / PAGE_SIZE;
+        engine.highlighted_in_page = dong_idx % PAGE_SIZE;
+        let out2 = engine.process_key(vk::SPACE, Some(' '), mods);
+        assert_eq!(out2.commit.as_deref(), Some("董"));
+        assert!(!engine.is_composing());
+
+        // Immediately after progressive composition, "chendong" MUST recall "陈董" at #1!
+        let after = engine.query("chendong");
+        assert_eq!(after.first().map(|c| c.text.as_str()), Some("陈董"));
+
+        // And full sentence "chendongnihao" should also leverage learned "陈董"!
+        let sentence = engine.query("chendongnihao");
+        assert!(
+            sentence.iter().any(|c| c.text == "陈董你好"),
+            "expected 陈董你好 in {:?}",
+            sentence.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+        engine.reset();
+
+        // 2) Also verify adjacent separate commits ("wang"->王 then "zong"->棕 => "王棕").
+        let wz_before = engine.query("wangzong");
+        assert!(!wz_before.iter().any(|c| c.text == "王棕"));
+        engine.reset();
+
+        for ch in "wang".chars() {
+            engine.process_key(0, Some(ch), mods);
+        }
+        let w_idx = engine.candidates.iter().position(|c| c.text == "王").unwrap();
+        engine.page = w_idx / PAGE_SIZE;
+        engine.highlighted_in_page = w_idx % PAGE_SIZE;
+        engine.process_key(vk::SPACE, Some(' '), mods);
+
+        for ch in "zong".chars() {
+            engine.process_key(0, Some(ch), mods);
+        }
+        let z_idx = engine.candidates.iter().position(|c| c.text == "棕").unwrap();
+        engine.page = z_idx / PAGE_SIZE;
+        engine.highlighted_in_page = z_idx % PAGE_SIZE;
+        engine.process_key(vk::SPACE, Some(' '), mods);
+
+        let wz = engine.query("wangzong");
+        assert!(
+            wz.iter().any(|c| c.text == "王棕"),
+            "expected 王棕 after consecutive picks, got {:?}",
+            wz.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
     }
 }

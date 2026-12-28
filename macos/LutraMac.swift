@@ -113,6 +113,7 @@ final class LutraBridge {
     func nextPage() -> EngineState { query("NEXT_PAGE\n") }
     func selectCandidate(_ idx: Int) -> EngineState { query("SELECT \(idx)\n") }
     func reset() -> EngineState { query("RESET\n") }
+    func breakPhrase() { _ = query("BREAK_PHRASE\n") }
 
     private func query(_ cmd: String) -> EngineState {
         sendRaw(cmd)
@@ -376,8 +377,10 @@ final class CandidateView: NSView {
 
     func measureCardSize() -> NSSize {
         let preFont = NSFont.systemFont(ofSize: 13, weight: .medium)
-        let candFont = NSFont.systemFont(ofSize: 15, weight: .regular)
         let candBold = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        let idxSlotW = (1...5)
+            .map { ("\($0)." as NSString).size(withAttributes: [.font: candBold]).width }
+            .max() ?? 14
 
         let preW = (state.preedit as NSString).size(withAttributes: [.font: preFont]).width
         let canExpand = state.totalCandidates > Self.gridCols || state.expanded
@@ -392,20 +395,16 @@ final class CandidateView: NSView {
             var colW = [CGFloat](repeating: 0, count: Self.gridCols)
             for (i, text) in state.candidates.enumerated() {
                 let col = i % Self.gridCols
-                let font = (i == state.highlightedIndex) ? candBold : candFont
-                let idxStr = "\(col + 1)."
-                let idxW = (idxStr as NSString).size(withAttributes: [.font: font]).width + Self.idxGap
-                let txtW = (text as NSString).size(withAttributes: [.font: font]).width
-                colW[col] = max(colW[col], Self.pillPadX + idxW + txtW + Self.pillPadX)
+                let txtW = (text as NSString).size(withAttributes: [.font: candBold]).width
+                colW[col] = max(colW[col], Self.pillPadX + idxSlotW + Self.idxGap + txtW + Self.pillPadX)
             }
             maxRowW = colW.reduce(0, +) + CGFloat(Self.gridCols - 1) * Self.itemGap
         } else {
             for (i, text) in state.candidates.enumerated() {
                 if i > 0 { maxRowW += Self.itemGap }
-                let font = (i == state.highlightedIndex) ? candBold : candFont
                 let idxStr = "\(i + 1)."
-                let idxW = (idxStr as NSString).size(withAttributes: [.font: font]).width + Self.idxGap
-                let txtW = (text as NSString).size(withAttributes: [.font: font]).width
+                let idxW = (idxStr as NSString).size(withAttributes: [.font: candBold]).width + Self.idxGap
+                let txtW = (text as NSString).size(withAttributes: [.font: candBold]).width
                 maxRowW += Self.pillPadX + idxW + txtW + Self.pillPadX
             }
         }
@@ -550,6 +549,9 @@ final class CandidateView: NSView {
         itemRects.removeAll(keepingCapacity: true)
         let candFont = NSFont.systemFont(ofSize: 15, weight: .regular)
         let candBold = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        let idxSlotW = (1...5)
+            .map { ("\($0)." as NSString).size(withAttributes: [.font: candBold]).width }
+            .max() ?? 14
         let rowStartY = Self.headerH + Self.rowTopGap
         let pillRadius: CGFloat = 9
         let availW = card.width - Self.padX * 2
@@ -560,11 +562,8 @@ final class CandidateView: NSView {
             var colW = [CGFloat](repeating: 0, count: Self.gridCols)
             for (i, text) in state.candidates.enumerated() {
                 let col = i % Self.gridCols
-                let font = (i == state.highlightedIndex) ? candBold : candFont
-                let idxStr = "\(col + 1)."
-                let idxW = (idxStr as NSString).size(withAttributes: [.font: font]).width + Self.idxGap
-                let txtW = (text as NSString).size(withAttributes: [.font: font]).width
-                colW[col] = max(colW[col], Self.pillPadX + idxW + txtW + Self.pillPadX)
+                let txtW = (text as NSString).size(withAttributes: [.font: candBold]).width
+                colW[col] = max(colW[col], Self.pillPadX + idxSlotW + Self.idxGap + txtW + Self.pillPadX)
             }
             let usedCols = min(Self.gridCols, state.candidates.count)
             if usedCols > 0 {
@@ -587,6 +586,7 @@ final class CandidateView: NSView {
                     isActive: i == state.highlightedIndex,
                     isHovered: hoverAction == .selectCandidate(i),
                     displayIdx: row == activeRow ? col + 1 : nil,
+                    reservedIdxSlotW: idxSlotW,
                     text: text,
                     font: i == state.highlightedIndex ? candBold : candFont
                 )
@@ -595,11 +595,9 @@ final class CandidateView: NSView {
             var widths = [CGFloat]()
             widths.reserveCapacity(state.candidates.count)
             for (i, text) in state.candidates.enumerated() {
-                let isActive = i == state.highlightedIndex
-                let font = isActive ? candBold : candFont
                 let idxStr = "\(i + 1)."
-                let idxW = (idxStr as NSString).size(withAttributes: [.font: font]).width
-                let txtW = (text as NSString).size(withAttributes: [.font: font]).width
+                let idxW = (idxStr as NSString).size(withAttributes: [.font: candBold]).width
+                let txtW = (text as NSString).size(withAttributes: [.font: candBold]).width
                 widths.append(Self.pillPadX + idxW + Self.idxGap + txtW + Self.pillPadX)
             }
             fitWidths(&widths, budget: availW, gap: Self.itemGap, minW: minItemW)
@@ -617,6 +615,7 @@ final class CandidateView: NSView {
                     isActive: isActive,
                     isHovered: hoverAction == .selectCandidate(i),
                     displayIdx: i + 1,
+                    reservedIdxSlotW: nil,
                     text: text,
                     font: font
                 )
@@ -625,7 +624,7 @@ final class CandidateView: NSView {
         }
     }
 
-    private func drawCandidatePill(rect: NSRect, radius: CGFloat, isActive: Bool, isHovered: Bool, displayIdx: Int?, text: String, font: NSFont) {
+    private func drawCandidatePill(rect: NSRect, radius: CGFloat, isActive: Bool, isHovered: Bool, displayIdx: Int?, reservedIdxSlotW: CGFloat?, text: String, font: NSFont) {
         if isActive {
             drawGradientRoundedRect(
                 rect,
@@ -641,7 +640,20 @@ final class CandidateView: NSView {
         }
 
         var x = rect.minX + Self.pillPadX
-        if let num = displayIdx {
+        if let slotW = reservedIdxSlotW {
+            if let num = displayIdx {
+                let idxStr = NSAttributedString(
+                    string: "\(num).",
+                    attributes: [
+                        .font: font,
+                        .foregroundColor: isActive ? Theme.idxActive : Theme.idxNormal,
+                    ]
+                )
+                let sz = idxStr.size()
+                idxStr.draw(at: NSPoint(x: x + max(0, slotW - sz.width), y: rect.midY - sz.height * 0.5))
+            }
+            x += slotW + Self.idxGap
+        } else if let num = displayIdx {
             let idxStr = NSAttributedString(
                 string: "\(num).",
                 attributes: [
@@ -1236,6 +1248,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if st.handled {
             applyState(st)
             return true
+        }
+
+        // Unhandled key outside composition breaks consecutive Chinese phrase pairing.
+        if currentState.preedit.isEmpty {
+            bridge.breakPhrase()
         }
 
         // Keep unhandled printable ASCII (e.g. Shift+letter, Caps Lock, digits, punctuation)

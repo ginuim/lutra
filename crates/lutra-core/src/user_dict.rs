@@ -39,6 +39,10 @@ struct PersistedUserDict {
 pub struct UserDictionary {
     /// `(pinyin_key, word)` -> user selection count.
     counts: HashMap<(String, String), u32>,
+    /// Secondary index: normalized `pinyin_key` -> distinct learned words.
+    by_pinyin: HashMap<String, Vec<String>>,
+    /// Secondary index: space-separated initials (e.g. `"c d"`) -> `(pinyin_key, word)`.
+    by_abbr: HashMap<String, Vec<(String, String)>>,
     /// Recent committed characters kept strictly in volatile RAM for reranking.
     context: String,
     /// When true, do not record any words and keep context empty.
@@ -47,6 +51,36 @@ pub struct UserDictionary {
     storage_path: Option<PathBuf>,
     /// True when in-memory counts have unpersisted changes.
     dirty: bool,
+}
+
+fn normalize_pinyin_key(pinyin_key: &str) -> String {
+    pinyin_key
+        .split_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn abbr_key_for_pinyin(norm_pinyin: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for syl in norm_pinyin.split(' ') {
+        if let Some(ch) = syl.chars().next() {
+            if ch.is_ascii_alphabetic() {
+                parts.push(ch.to_ascii_lowercase());
+            }
+        }
+    }
+    if parts.len() >= 2 {
+        Some(
+            parts
+                .into_iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    } else {
+        None
+    }
 }
 
 impl UserDictionary {
@@ -85,17 +119,35 @@ impl UserDictionary {
         let payload: PersistedUserDict = bincode::deserialize(&bytes[8..])?;
         let mut count = 0usize;
         for (pinyin, word, hits) in payload.entries {
-            if pinyin.is_empty() || word.is_empty() || hits == 0 {
+            let norm = normalize_pinyin_key(&pinyin);
+            if norm.is_empty() || word.is_empty() || hits == 0 {
                 continue;
             }
             if word.chars().all(|c| c.is_ascii_digit()) {
                 continue;
             }
-            let entry = self.counts.entry((pinyin, word)).or_insert(0);
+            let entry = self.counts.entry((norm.clone(), word.clone())).or_insert(0);
             *entry = (*entry).max(hits);
+            self.index_entry(&norm, &word);
             count += 1;
         }
         Ok(count)
+    }
+
+    fn index_entry(&mut self, norm_pinyin: &str, word: &str) {
+        let list = self.by_pinyin.entry(norm_pinyin.to_string()).or_default();
+        if !list.iter().any(|w| w == word) {
+            list.push(word.to_string());
+        }
+        if let Some(abbr) = abbr_key_for_pinyin(norm_pinyin) {
+            let abbr_list = self.by_abbr.entry(abbr).or_default();
+            if !abbr_list
+                .iter()
+                .any(|(p, w)| p == norm_pinyin && w == word)
+            {
+                abbr_list.push((norm_pinyin.to_string(), word.to_string()));
+            }
+        }
     }
 
     /// Atomically persist learned word counts to `path` via temp file + rename.
@@ -180,14 +232,7 @@ impl UserDictionary {
         if word.chars().all(|c| c.is_ascii_digit()) {
             return;
         }
-        if !pinyin_key.is_empty() && !word.is_empty() {
-            let entry = self
-                .counts
-                .entry((pinyin_key.to_string(), word.to_string()))
-                .or_insert(0);
-            *entry = entry.saturating_add(1);
-            self.dirty = true;
-        }
+        self.record_user_phrase(pinyin_key, word, 1);
 
         self.context.push_str(word);
         let char_count = self.context.chars().count();
@@ -201,6 +246,73 @@ impl UserDictionary {
                 .unwrap_or(0);
             self.context.drain(..byte_idx);
         }
+    }
+
+    /// Record or reinforce a user phrase `(pinyin_key, word)` without altering `context`.
+    pub fn record_user_phrase(&mut self, pinyin_key: &str, word: &str, weight: u32) {
+        if self.sensitive_mode || weight == 0 {
+            return;
+        }
+        if word.is_empty() || word.chars().all(|c| c.is_ascii_digit()) {
+            return;
+        }
+        let norm = normalize_pinyin_key(pinyin_key);
+        if norm.is_empty() {
+            return;
+        }
+        let entry = self
+            .counts
+            .entry((norm.clone(), word.to_string()))
+            .or_insert(0);
+        *entry = entry.saturating_add(weight);
+        self.index_entry(&norm, word);
+        self.dirty = true;
+    }
+
+    /// Recall user-learned words matching the exact space-separated pinyin key,
+    /// sorted by frequency descending.
+    pub fn lookup_exact(&self, pinyin_key: &str) -> Vec<(String, u32)> {
+        if self.sensitive_mode || pinyin_key.is_empty() {
+            return Vec::new();
+        }
+        let Some(words) = self.by_pinyin.get(pinyin_key) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, u32)> = words
+            .iter()
+            .filter_map(|w| {
+                self.counts
+                    .get(&(pinyin_key.to_string(), w.clone()))
+                    .copied()
+                    .filter(|&c| c > 0)
+                    .map(|c| (w.clone(), c))
+            })
+            .collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1));
+        out
+    }
+
+    /// Recall user-learned multi-syllable words matching an initial-only abbreviation key
+    /// (e.g. `"c d"` -> `("chen dong", "陈董", hits)`).
+    pub fn lookup_abbr(&self, abbr_key: &str) -> Vec<(String, String, u32)> {
+        if self.sensitive_mode || abbr_key.is_empty() {
+            return Vec::new();
+        }
+        let Some(items) = self.by_abbr.get(abbr_key) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, String, u32)> = items
+            .iter()
+            .filter_map(|(p, w)| {
+                self.counts
+                    .get(&(p.clone(), w.clone()))
+                    .copied()
+                    .filter(|&c| c > 0)
+                    .map(|c| (p.clone(), w.clone(), c))
+            })
+            .collect();
+        out.sort_by(|a, b| b.2.cmp(&a.2));
+        out
     }
 
     /// Frequency boost in log-score space for previously chosen user words.

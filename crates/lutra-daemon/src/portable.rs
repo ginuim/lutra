@@ -305,9 +305,12 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         }
 
         if !st.engine.test_key(vk, ascii_char, modifiers) {
-            // Also keep uppercase English letters (Shift / Caps Lock) inside Lutra
-            // when not composing so the underlying IME cannot hijack them.
+            // Non-pinyin key outside composition breaks adjacent Chinese phrase pairing
+            // (e.g. Enter / Backspace / Arrows / Space / punctuation).
             if !st.engine.is_composing() {
+                st.engine.break_phrase_chain();
+                // Also keep uppercase English letters (Shift / Caps Lock) inside Lutra
+                // when not composing so the underlying IME cannot hijack them.
                 if let Some(ch) = ascii_char.filter(|c| c.is_ascii_alphabetic()) {
                     let mut utf8 = [0u8; 4];
                     send_unicode_text(ch.encode_utf8(&mut utf8));
