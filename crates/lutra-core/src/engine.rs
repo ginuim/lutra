@@ -48,6 +48,9 @@ struct RankedCandidate {
     text: String,
     pinyin_key: String,
     covers_all: bool,
+    /// Number of leading tokens in `paths[0]` consumed by a partial prefix candidate
+    /// (0 when `covers_all` is true).
+    consumed_tokens: usize,
     base_score: f32,
     final_score: f32,
 }
@@ -315,7 +318,7 @@ impl LutraEngine {
                 self.next_page();
                 self.outcome(true, None)
             }
-            vk::UP | vk::LEFT => {
+            vk::LEFT => {
                 let ps = self.active_page_size();
                 if self.highlighted_in_page > 0 {
                     self.highlighted_in_page -= 1;
@@ -325,7 +328,7 @@ impl LutraEngine {
                 }
                 self.outcome(true, None)
             }
-            vk::DOWN | vk::RIGHT => {
+            vk::RIGHT => {
                 let ps = self.active_page_size();
                 let page_len = self.current_page_len();
                 if self.highlighted_in_page + 1 < page_len {
@@ -333,6 +336,54 @@ impl LutraEngine {
                 } else if (self.page + 1) * ps < self.candidates.len() {
                     self.page += 1;
                     self.highlighted_in_page = 0;
+                }
+                self.outcome(true, None)
+            }
+            vk::UP => {
+                if self.expanded {
+                    if self.highlighted_in_page >= PAGE_SIZE {
+                        self.highlighted_in_page -= PAGE_SIZE;
+                    } else if self.page > 0 {
+                        let col = self.highlighted_in_page % PAGE_SIZE;
+                        self.page -= 1;
+                        self.highlighted_in_page = (EXPANDED_PAGE_SIZE - PAGE_SIZE) + col;
+                    } else {
+                        let col = self.highlighted_in_page % PAGE_SIZE;
+                        self.expanded = false;
+                        self.page = 0;
+                        let page_len = self.current_page_len();
+                        self.highlighted_in_page = col.min(page_len.saturating_sub(1));
+                    }
+                } else if self.page > 0 {
+                    let col = self.highlighted_in_page;
+                    self.page -= 1;
+                    let page_len = self.current_page_len();
+                    self.highlighted_in_page = col.min(page_len.saturating_sub(1));
+                }
+                self.outcome(true, None)
+            }
+            vk::DOWN => {
+                if !self.expanded {
+                    if self.candidates.len() > PAGE_SIZE {
+                        let abs_idx = self.page * PAGE_SIZE + self.highlighted_in_page;
+                        self.expanded = true;
+                        self.page = abs_idx / EXPANDED_PAGE_SIZE;
+                        self.highlighted_in_page = abs_idx % EXPANDED_PAGE_SIZE;
+                    }
+                } else {
+                    let page_len = self.current_page_len();
+                    let col = self.highlighted_in_page % PAGE_SIZE;
+                    let cur_row = self.highlighted_in_page / PAGE_SIZE;
+                    let last_row = page_len.saturating_sub(1) / PAGE_SIZE;
+                    if self.highlighted_in_page + PAGE_SIZE < page_len {
+                        self.highlighted_in_page += PAGE_SIZE;
+                    } else if cur_row < last_row {
+                        self.highlighted_in_page = page_len - 1;
+                    } else if (self.page + 1) * EXPANDED_PAGE_SIZE < self.candidates.len() {
+                        self.page += 1;
+                        let next_len = self.current_page_len();
+                        self.highlighted_in_page = col.min(next_len.saturating_sub(1));
+                    }
                 }
                 self.outcome(true, None)
             }
@@ -360,6 +411,19 @@ impl LutraEngine {
         if let Some(cand) = chosen {
             self.user_dict.record_commit(&cand.pinyin_key, &cand.text);
             let _ = self.user_dict.flush();
+            if !cand.covers_all && cand.consumed_tokens > 0 {
+                let paths = segment_pinyin(&self.raw_input, 1);
+                if let Some(primary) = paths.first() {
+                    let remaining =
+                        consume_raw_prefix(&self.raw_input, primary, cand.consumed_tokens);
+                    if !remaining.is_empty() {
+                        self.raw_input = remaining;
+                        self.expanded = false;
+                        self.recompute_candidates();
+                        return Some(cand.text);
+                    }
+                }
+            }
             self.reset();
             Some(cand.text)
         } else {
@@ -449,7 +513,7 @@ impl LutraEngine {
         let primary_is_full = paths[0].iter().all(|t| t.is_full_syllable);
 
         for (path_idx, tokens) in paths.iter().enumerate() {
-            let path_penalty = -(path_idx as f32) * 0.4;
+            let path_penalty = -(path_idx as f32) * 0.7;
             let full_key = tokens
                 .iter()
                 .map(|t| t.text.as_str())
@@ -466,6 +530,7 @@ impl LutraEngine {
                         text: entry.word.clone(),
                         pinyin_key: entry.pinyin.clone(),
                         covers_all: true,
+                        consumed_tokens: 0,
                         base_score: (entry.log_prob / norm) + boost + 1.5 + path_penalty,
                         final_score: 0.0,
                     });
@@ -484,6 +549,7 @@ impl LutraEngine {
                             text: entry.word.clone(),
                             pinyin_key: entry.pinyin.clone(),
                             covers_all: true,
+                            consumed_tokens: 0,
                             base_score: (entry.log_prob / norm) + boost + 0.6 + path_penalty,
                             final_score: 0.0,
                         });
@@ -501,6 +567,7 @@ impl LutraEngine {
                             text: sentence,
                             pinyin_key: full_key.clone(),
                             covers_all: true,
+                            consumed_tokens: 0,
                             base_score: (lattice_score / norm) + boost + path_penalty,
                             final_score: 0.0,
                         });
@@ -516,6 +583,7 @@ impl LutraEngine {
                             text: entry.word,
                             pinyin_key: entry.pinyin,
                             covers_all: true,
+                            consumed_tokens: 0,
                             base_score: entry.log_prob - 0.5 + path_penalty,
                             final_score: 0.0,
                         });
@@ -524,29 +592,8 @@ impl LutraEngine {
             }
         }
 
-        // Prefix partial-word fallback (first token matches) so user can commit progressively.
-        if let Some(first_token) = paths[0].first() {
-            if paths[0].len() > 1 {
-                for entry in self.dict.lookup_exact(std::slice::from_ref(first_token)).iter().take(5) {
-                    if seen.insert(entry.word.clone()) {
-                        pool.push(RankedCandidate {
-                            text: entry.word.clone(),
-                            pinyin_key: entry.pinyin.clone(),
-                            covers_all: false,
-                            base_score: entry.log_prob - 3.0,
-                            final_score: 0.0,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Keep top 40 so the expanded candidate grid has rich choices.
-        pool.sort_by(|a, b| {
-            b.covers_all
-                .cmp(&a.covers_all)
-                .then_with(|| b.base_score.total_cmp(&a.base_score))
-        });
+        // Keep top 40 full-span candidates so the expanded candidate grid has rich choices.
+        pool.sort_by(|a, b| b.base_score.total_cmp(&a.base_score));
         pool.truncate(40);
 
         // L2: Neural + N-gram reranking for multi-character candidates or when context exists.
@@ -564,11 +611,54 @@ impl LutraEngine {
             }
         }
 
-        pool.sort_by(|a, b| {
-            b.covers_all
-                .cmp(&a.covers_all)
-                .then_with(|| b.final_score.total_cmp(&a.final_score))
-        });
+        pool.sort_by(|a, b| b.final_score.total_cmp(&a.final_score));
+
+        // Prefix partial-word fallback kept separately so full-span combinations never
+        // crowd out progressive word/character commits (e.g., selecting 健 then 保通).
+        let primary = &paths[0];
+        if primary.len() > 1 {
+            let mut prefix_pool: Vec<RankedCandidate> = Vec::new();
+            if primary.len() > 2 {
+                for entry in self.dict.lookup_exact(&primary[..2]).iter().take(6) {
+                    if seen.insert(entry.word.clone()) {
+                        let boost = self.user_dict.boost_score(&entry.pinyin, &entry.word);
+                        prefix_pool.push(RankedCandidate {
+                            text: entry.word.clone(),
+                            pinyin_key: entry.pinyin.clone(),
+                            covers_all: false,
+                            consumed_tokens: 2,
+                            base_score: entry.log_prob + boost - 2.0,
+                            final_score: entry.log_prob + boost - 2.0,
+                        });
+                    }
+                }
+            }
+            for entry in self
+                .dict
+                .lookup_exact(std::slice::from_ref(&primary[0]))
+                .iter()
+                .take(24)
+            {
+                if seen.insert(entry.word.clone()) {
+                    let boost = self.user_dict.boost_score(&entry.pinyin, &entry.word);
+                    prefix_pool.push(RankedCandidate {
+                        text: entry.word.clone(),
+                        pinyin_key: entry.pinyin.clone(),
+                        covers_all: false,
+                        consumed_tokens: 1,
+                        base_score: entry.log_prob + boost - 3.0,
+                        final_score: entry.log_prob + boost - 3.0,
+                    });
+                }
+            }
+            prefix_pool.sort_by(|a, b| {
+                b.consumed_tokens
+                    .cmp(&a.consumed_tokens)
+                    .then_with(|| b.final_score.total_cmp(&a.final_score))
+            });
+            pool.extend(prefix_pool);
+        }
+
         self.candidates = pool;
     }
 
@@ -645,6 +735,35 @@ impl Default for LutraEngine {
     }
 }
 
+/// Strip the leading `count` tokens (and any adjacent apostrophe separators) from `raw`.
+fn consume_raw_prefix(raw: &str, tokens: &[PinyinToken], count: usize) -> String {
+    let mut pos = 0usize;
+    let bytes = raw.as_bytes();
+    for tok in tokens.iter().take(count) {
+        while pos < bytes.len() && bytes[pos] == b'\'' {
+            pos += 1;
+        }
+        let tbytes = tok.text.as_bytes();
+        let mut ti = 0usize;
+        while pos < bytes.len() && ti < tbytes.len() {
+            if bytes[pos] == b'\'' {
+                pos += 1;
+                continue;
+            }
+            if bytes[pos].to_ascii_lowercase() == tbytes[ti] {
+                pos += 1;
+                ti += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    while pos < bytes.len() && bytes[pos] == b'\'' {
+        pos += 1;
+    }
+    raw[pos..].to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,5 +803,76 @@ mod tests {
         assert!(committed.handled);
         assert_eq!(committed.commit.as_deref(), Some("你好"));
         assert!(!engine.is_composing());
+    }
+
+    #[test]
+    fn up_down_expand_collapse_and_grid_navigation() {
+        let mut engine = LutraEngine::new();
+        let mods = Modifiers::default();
+
+        // Build a query with > PAGE_SIZE (5) candidates.
+        for ch in "zhongguorenmin".chars() {
+            engine.process_key(0, Some(ch), mods);
+        }
+        assert!(engine.candidates.len() > PAGE_SIZE);
+        assert!(!engine.expanded);
+
+        // Right moves horizontally by 1; Left moves back by 1.
+        let r1 = engine.process_key(vk::RIGHT, None, mods);
+        assert_eq!(r1.candidate_state.highlighted_index, 1);
+        assert!(!r1.candidate_state.expanded);
+
+        let l1 = engine.process_key(vk::LEFT, None, mods);
+        assert_eq!(l1.candidate_state.highlighted_index, 0);
+
+        // Down in compact mode expands the grid (preserving column 0).
+        let d_expand = engine.process_key(vk::DOWN, None, mods);
+        assert!(d_expand.candidate_state.expanded);
+        assert_eq!(d_expand.candidate_state.highlighted_index, 0);
+
+        // Right moves to column 1; Down moves down 1 row (+5 -> index 6).
+        let r2 = engine.process_key(vk::RIGHT, None, mods);
+        assert_eq!(r2.candidate_state.highlighted_index, 1);
+        let d_row = engine.process_key(vk::DOWN, None, mods);
+        assert_eq!(d_row.candidate_state.highlighted_index, 1 + PAGE_SIZE);
+
+        // Up moves back up 1 row (-5 -> index 1).
+        let u_row = engine.process_key(vk::UP, None, mods);
+        assert_eq!(u_row.candidate_state.highlighted_index, 1);
+
+        // Up on row 0, page 0 collapses back to compact mode (preserving column 1).
+        let u_collapse = engine.process_key(vk::UP, None, mods);
+        assert!(!u_collapse.candidate_state.expanded);
+        assert_eq!(u_collapse.candidate_state.highlighted_index, 1);
+    }
+
+    #[test]
+    fn progressive_commit_preserves_remaining_pinyin() {
+        let paths = segment_pinyin("jian'bao'tong", 2);
+        assert_eq!(consume_raw_prefix("jian'bao'tong", &paths[0], 1), "bao'tong");
+        assert_eq!(consume_raw_prefix("jian'bao'tong", &paths[0], 2), "tong");
+        assert_eq!(consume_raw_prefix("jianbaotong", &paths[0], 1), "baotong");
+
+        let mut engine = LutraEngine::new();
+        let mods = Modifiers::default();
+        for ch in "bao'xian".chars() {
+            engine.process_key(0, Some(ch), mods);
+        }
+        // Inject a synthetic partial-prefix candidate for the first syllable `bao` -> `保`.
+        let partial_idx = engine
+            .candidates
+            .iter()
+            .position(|c| !c.covers_all && c.consumed_tokens == 1);
+        assert!(partial_idx.is_some(), "expected single-syllable prefix fallback");
+
+        let idx = partial_idx.unwrap();
+        let expected_word = engine.candidates[idx].text.clone();
+        engine.page = idx / PAGE_SIZE;
+        engine.highlighted_in_page = idx % PAGE_SIZE;
+
+        let out = engine.process_key(vk::SPACE, Some(' '), mods);
+        assert_eq!(out.commit.as_deref(), Some(expected_word.as_str()));
+        assert!(engine.is_composing(), "remaining pinyin should stay active");
+        assert_eq!(engine.raw_input, "xian");
     }
 }
