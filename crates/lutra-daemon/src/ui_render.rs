@@ -443,12 +443,55 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draw a crisp rounded minimize/collapse `—` icon centered at `(cx, cy)`.
+    pub fn draw_minimize_icon(&mut self, cx: f32, cy: f32, size: f32, color: Rgba) {
+        let s = size * 0.48;
+        let hw = (size * 0.11).clamp(0.65, 1.3);
+        self.fill_capsule_segment(cx - s, cy, cx + s, cy, hw, color);
+    }
+
     /// Draw a crisp rounded close `×` icon centered at `(cx, cy)`.
     pub fn draw_close_icon(&mut self, cx: f32, cy: f32, size: f32, color: Rgba) {
         let s = size * 0.44;
         let hw = (size * 0.11).clamp(0.65, 1.3);
         self.fill_capsule_segment(cx - s, cy - s, cx + s, cy + s, hw, color);
         self.fill_capsule_segment(cx + s, cy - s, cx - s, cy + s, hw, color);
+    }
+
+    /// Draw a taskbar tray icon: plump otter badge plus a bottom-right status dot
+    /// (warm orange for Chinese mode, cool charcoal with silver rim for English mode).
+    pub fn draw_tray_otter_icon(&mut self, chinese_mode: bool) {
+        let size = self.width.min(self.height) as f32;
+        self.draw_tada_otter_badge(size * 0.47, size * 0.47, size * 0.45);
+
+        let dot_cx = size * 0.78;
+        let dot_cy = size * 0.78;
+        let outer_r = size * 0.21;
+        let inner_r = size * 0.155;
+        let rim = Rgba::rgb(26, 22, 24);
+        let fill = if chinese_mode {
+            theme::ACCENT_TOP
+        } else {
+            Rgba::rgb(138, 130, 126)
+        };
+        let min_x = ((dot_cx - outer_r - 1.5).floor() as i32).max(0);
+        let min_y = ((dot_cy - outer_r - 1.5).floor() as i32).max(0);
+        let max_x = ((dot_cx + outer_r + 1.5).ceil() as i32).min(self.width);
+        let max_y = ((dot_cy + outer_r + 1.5).ceil() as i32).min(self.height);
+        for y in min_y..max_y {
+            for x in min_x..max_x {
+                let d = ((x as f32 + 0.5 - dot_cx).hypot(y as f32 + 0.5 - dot_cy)) - outer_r;
+                let cov_outer = (0.5 - d).clamp(0.0, 1.0);
+                if cov_outer > 0.0 {
+                    self.blend_pixel(x, y, rim, cov_outer);
+                }
+                let d_in = ((x as f32 + 0.5 - dot_cx).hypot(y as f32 + 0.5 - dot_cy)) - inner_r;
+                let cov_in = (0.5 - d_in).clamp(0.0, 1.0);
+                if cov_in > 0.0 {
+                    self.blend_pixel(x, y, fill, cov_in);
+                }
+            }
+        }
     }
 
     /// Draw the tada-inspired "小水獭" (Lutra) otter mascot badge!
@@ -775,5 +818,21 @@ mod tests {
         let mid = ((40 * 160 + 80) * 4) as usize;
         assert!(buf[mid + 3] > 235);
         assert!(buf[mid + 2] >= buf[mid], "card should have subtle warm dark tint");
+    }
+
+    #[test]
+    fn tray_icon_reflects_chinese_vs_english_mode() {
+        let mut cn = vec![0u8; 32 * 32 * 4];
+        Canvas::new(32, 32, &mut cn).draw_tray_otter_icon(true);
+
+        let mut en = vec![0u8; 32 * 32 * 4];
+        Canvas::new(32, 32, &mut en).draw_tray_otter_icon(false);
+
+        // Status dot center at (25, 25): CN should be vivid warm orange (R >> B), EN neutral gray.
+        let dot = (25 * 32 + 25) * 4;
+        assert!(cn[dot + 3] > 240);
+        assert!(en[dot + 3] > 240);
+        assert!(cn[dot + 2] > cn[dot] + 120, "CN dot should be warm orange");
+        assert!((en[dot + 2] as i32 - en[dot] as i32).abs() < 30, "EN dot should be neutral");
     }
 }

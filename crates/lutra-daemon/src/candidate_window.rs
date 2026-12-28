@@ -13,36 +13,46 @@
 //! so clicking or hovering them NEVER steals focus.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use lutra_protocol::{CandidateState, CaretRect};
-use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    GdiFlush, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, MonitorFromPoint, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
+    DrawTextW, GdiFlush, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, MonitorFromPoint,
+    ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
+    DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
+    HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
-    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MSG,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, ULW_ALPHA, WM_APP, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HICON,
+    HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND, MA_NOACTIVATE,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::ui_render::{sdf_round_rect, theme, Canvas, ChevronDir, Rgba};
@@ -50,6 +60,13 @@ use crate::ui_render::{sdf_round_rect, theme, Canvas, ChevronDir, Rgba};
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_LUTRA_REFRESH: u32 = WM_APP + 1;
 const WM_LUTRA_STATUS_REFRESH: u32 = WM_APP + 2;
+const WM_LUTRA_TRAY_ICON: u32 = WM_APP + 3;
+const WM_LUTRA_SHUTDOWN: u32 = WM_APP + 4;
+
+const TRAY_ICON_UID: u32 = 1;
+const MENU_ID_TOGGLE_MODE: u32 = 1001;
+const MENU_ID_TOGGLE_BAR: u32 = 1002;
+const MENU_ID_QUIT: u32 = 1003;
 
 // Logical (96-DPI) metrics for the rounded candidate popup.
 const SHADOW_PAD_X: f32 = 12.0;
@@ -70,12 +87,13 @@ const MIN_WIN_WIDTH: f32 = 176.0;
 const MAX_WIN_WIDTH: f32 = 640.0;
 
 // Logical (96-DPI) metrics for the full-capsule floating status bar.
-const BAR_CARD_W: f32 = 168.0;
+const BAR_CARD_W: f32 = 192.0;
 const BAR_CARD_H: f32 = 38.0;
 const BAR_DIVIDER_X: f32 = 86.0;
 const BAR_TOGGLE_LEFT: f32 = 94.0;
 const BAR_TOGGLE_RIGHT: f32 = 132.0;
-const BAR_CLOSE_CENTER_X: f32 = 150.0;
+const BAR_MINIMIZE_CENTER_X: f32 = 149.0;
+const BAR_CLOSE_CENTER_X: f32 = 173.0;
 
 /// Interactive actions emitted by clicking controls on the candidate popup or status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +113,7 @@ enum BarHover {
     #[default]
     None,
     ToggleMode,
+    Minimize,
     Close,
 }
 
@@ -104,6 +123,7 @@ struct UiModel {
     caret: CaretRect,
     visible: bool,
     chinese_mode: bool,
+    tray_enabled: bool,
     show_status_bar: bool,
     on_action: Option<UiActionCallback>,
     // Cached hit-test rectangles inside the layered candidate popup window (client px).
@@ -119,6 +139,7 @@ struct UiModel {
     bar_card_rect: RECT,
     bar_card_radius: f32,
     bar_toggle_rect: RECT,
+    bar_minimize_rect: RECT,
     bar_close_rect: RECT,
     bar_hover: BarHover,
 }
@@ -153,13 +174,30 @@ impl CandidateWindowHandle {
         }
     }
 
-    /// Enable the floating draggable status bar and wire UI actions (used in `--portable` mode).
-    pub fn enable_status_bar(&self, on_action: UiActionCallback) {
+    /// Enable the taskbar tray icon and optional floating status bar (used in `--portable` mode).
+    pub fn enable_status_bar(&self, on_action: UiActionCallback, show_floating_bar: bool) {
         if let Ok(mut m) = self.model.lock() {
-            m.show_status_bar = true;
+            m.tray_enabled = true;
+            m.show_status_bar = show_floating_bar;
             m.on_action = Some(on_action);
         }
         self.notify_status_refresh();
+    }
+
+    /// Cleanly remove the taskbar tray icon and stop the UI message loop on exit.
+    pub fn shutdown(&self) {
+        if let Ok(guard) = self.bar_hwnd.lock() {
+            if let Some(raw) = *guard {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(raw as *mut _),
+                        WM_LUTRA_SHUTDOWN,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
     }
 
     pub fn set_chinese_mode(&self, chinese: bool) {
@@ -234,6 +272,14 @@ struct DragState {
     start_win_pos: POINT,
 }
 
+#[derive(Default)]
+struct TrayState {
+    added: bool,
+    cn_icon: Option<HICON>,
+    en_icon: Option<HICON>,
+    taskbar_created_msg: u32,
+}
+
 thread_local! {
     static UI_MODEL: std::cell::RefCell<Option<Arc<Mutex<UiModel>>>> = const { std::cell::RefCell::new(None) };
     static BAR_DRAG: std::cell::RefCell<DragState> = const { std::cell::RefCell::new(DragState {
@@ -241,6 +287,52 @@ thread_local! {
         start_cursor: POINT { x: 0, y: 0 },
         start_win_pos: POINT { x: 0, y: 0 },
     }) };
+    static TRAY_STATE: std::cell::RefCell<TrayState> = const { std::cell::RefCell::new(TrayState {
+        added: false,
+        cn_icon: None,
+        en_icon: None,
+        taskbar_created_msg: 0,
+    }) };
+}
+
+fn ui_prefs_path() -> Option<PathBuf> {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return Some(PathBuf::from(appdata).join("Lutra").join("ui_prefs.txt"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return Some(dir.join("ui_prefs.txt"));
+        }
+    }
+    None
+}
+
+/// Load persisted floating status bar visibility. Defaults to `false` (collapsed in taskbar tray).
+pub fn load_floating_bar_pref() -> bool {
+    let Some(path) = ui_prefs_path() else {
+        return false;
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    for line in content.lines() {
+        if let Some(val) = line.trim().strip_prefix("floating_bar=") {
+            return matches!(val.trim(), "1" | "true" | "yes");
+        }
+    }
+    false
+}
+
+fn save_floating_bar_pref(visible: bool) {
+    let Some(path) = ui_prefs_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format!("floating_bar={}\n", if visible { 1 } else { 0 }));
 }
 
 fn emit_action(action: UiAction) {
@@ -293,6 +385,11 @@ fn run_ui_thread(
     });
 
     unsafe {
+        let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        TRAY_STATE.with(|t| {
+            t.borrow_mut().taskbar_created_msg = taskbar_msg;
+        });
+
         let hinstance = match GetModuleHandleW(None) {
             Ok(h) => h,
             Err(_) => return,
@@ -1446,6 +1543,8 @@ unsafe fn hit_test_bar(lx: i32, ly: i32) -> BarHover {
         };
         if rect_contains(&m.bar_toggle_rect, lx, ly) {
             BarHover::ToggleMode
+        } else if rect_contains(&m.bar_minimize_rect, lx, ly) {
+            BarHover::Minimize
         } else if rect_contains(&m.bar_close_rect, lx, ly) {
             BarHover::Close
         } else {
@@ -1479,15 +1578,261 @@ unsafe fn bar_point_in_card(lx: i32, ly: i32) -> bool {
     })
 }
 
+unsafe fn set_floating_bar_visible(hwnd: HWND, visible: bool) {
+    UI_MODEL.with(|cell| {
+        if let Some(arc) = cell.borrow().as_ref() {
+            if let Ok(mut m) = arc.lock() {
+                m.show_status_bar = visible;
+                m.bar_hover = BarHover::None;
+            }
+        }
+    });
+    save_floating_bar_pref(visible);
+    refresh_status_bar(hwnd);
+}
+
+unsafe fn toggle_floating_bar_visible(hwnd: HWND) {
+    let next = UI_MODEL.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|arc| arc.lock().ok().map(|m| !m.show_status_bar))
+            .unwrap_or(true)
+    });
+    set_floating_bar_visible(hwnd, next);
+}
+
+unsafe fn create_tray_hicon(chinese_mode: bool) -> Option<HICON> {
+    let size = 32i32;
+    let surface = DibSurface::new(size, size)?;
+    {
+        let mut canvas = Canvas::new(size, size, surface.as_mut_slice());
+        canvas.draw_tray_otter_icon(chinese_mode);
+    }
+    // Convert premultiplied BGRA -> straight BGRA expected by CreateIconIndirect.
+    for px in surface.as_mut_slice().chunks_exact_mut(4) {
+        let a = px[3];
+        if a > 0 && a < 255 {
+            let a32 = a as u32;
+            px[0] = ((px[0] as u32 * 255) / a32).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255) / a32).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255) / a32).min(255) as u8;
+        }
+    }
+    let _ = GdiFlush();
+
+    let mask_bytes = vec![0u8; ((size * size) / 8) as usize];
+    let hbm_mask = CreateBitmap(
+        size,
+        size,
+        1,
+        1,
+        Some(mask_bytes.as_ptr() as *const c_void),
+    );
+    let info = ICONINFO {
+        fIcon: BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: hbm_mask,
+        hbmColor: surface.hbmp,
+    };
+    let icon = CreateIconIndirect(&info).ok();
+    if !hbm_mask.0.is_null() {
+        let _ = DeleteObject(hbm_mask);
+    }
+    icon
+}
+
+unsafe fn sync_tray_icon(hwnd: HWND, enabled: bool, chinese_mode: bool, force_readd: bool) {
+    TRAY_STATE.with(|cell| {
+        let mut tray = cell.borrow_mut();
+        if !enabled {
+            if tray.added {
+                let nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: TRAY_ICON_UID,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                tray.added = false;
+            }
+            return;
+        }
+
+        if tray.cn_icon.is_none() {
+            tray.cn_icon = create_tray_hicon(true);
+        }
+        if tray.en_icon.is_none() {
+            tray.en_icon = create_tray_hicon(false);
+        }
+        let hicon = if chinese_mode {
+            tray.cn_icon
+        } else {
+            tray.en_icon
+        }
+        .unwrap_or_default();
+
+        let tip = if chinese_mode {
+            "小水獭输入法 · 中文模式（左键切换中/英，右键菜单）"
+        } else {
+            "小水獭输入法 · 英文模式（左键切换中/英，右键菜单）"
+        };
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_UID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_LUTRA_TRAY_ICON,
+            hIcon: hicon,
+            ..Default::default()
+        };
+        for (dst, src) in nid.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
+            *dst = src;
+        }
+
+        if force_readd || !tray.added {
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                tray.added = true;
+            }
+        } else if !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+            tray.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        }
+    });
+}
+
+unsafe fn destroy_tray_resources(hwnd: HWND) {
+    TRAY_STATE.with(|cell| {
+        let mut tray = cell.borrow_mut();
+        if tray.added {
+            let nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_ICON_UID,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            tray.added = false;
+        }
+        if let Some(ic) = tray.cn_icon.take() {
+            let _ = DestroyIcon(ic);
+        }
+        if let Some(ic) = tray.en_icon.take() {
+            let _ = DestroyIcon(ic);
+        }
+    });
+}
+
+unsafe fn show_tray_context_menu(hwnd: HWND) {
+    let snapshot = UI_MODEL.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|arc| arc.lock().ok().map(|m| (m.chinese_mode, m.show_status_bar)))
+    });
+    let Some((chinese_mode, show_bar)) = snapshot else {
+        return;
+    };
+
+    let Ok(hmenu) = CreatePopupMenu() else {
+        return;
+    };
+
+    let mode_label: Vec<u16> = if chinese_mode {
+        "切换为英文 (En)\0".encode_utf16().collect()
+    } else {
+        "切换为中文 (中)\0".encode_utf16().collect()
+    };
+    let bar_label: Vec<u16> = "显示悬浮状态条\0".encode_utf16().collect();
+    let quit_label: Vec<u16> = "退出小水獭\0".encode_utf16().collect();
+
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_ID_TOGGLE_MODE as usize,
+        PCWSTR(mode_label.as_ptr()),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING | if show_bar { MF_CHECKED } else { MF_UNCHECKED },
+        MENU_ID_TOGGLE_BAR as usize,
+        PCWSTR(bar_label.as_ptr()),
+    );
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_ID_QUIT as usize,
+        PCWSTR(quit_label.as_ptr()),
+    );
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        hmenu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    )
+    .0 as u32;
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(hmenu);
+
+    match cmd {
+        MENU_ID_TOGGLE_MODE => emit_action(UiAction::ToggleMode),
+        MENU_ID_TOGGLE_BAR => toggle_floating_bar_visible(hwnd),
+        MENU_ID_QUIT => emit_action(UiAction::Quit),
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn bar_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_msg = TRAY_STATE.with(|t| t.borrow().taskbar_created_msg);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        let snap = UI_MODEL.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .and_then(|arc| arc.lock().ok().map(|m| (m.tray_enabled, m.chinese_mode)))
+        });
+        if let Some((tray_enabled, chinese_mode)) = snap {
+            sync_tray_icon(hwnd, tray_enabled, chinese_mode, true);
+        }
+        return LRESULT(0);
+    }
+
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
+        WM_LUTRA_SHUTDOWN => {
+            destroy_tray_resources(hwnd);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            destroy_tray_resources(hwnd);
+            LRESULT(0)
+        }
+        WM_LUTRA_TRAY_ICON => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            match ev {
+                WM_LBUTTONUP => emit_action(UiAction::ToggleMode),
+                WM_LBUTTONDBLCLK => toggle_floating_bar_visible(hwnd),
+                WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_context_menu(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            show_tray_context_menu(hwnd);
+            LRESULT(0)
+        }
         WM_NCHITTEST => {
             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1624,6 +1969,7 @@ unsafe extern "system" fn bar_wnd_proc(
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 match hit_test_bar(x, y) {
                     BarHover::ToggleMode => emit_action(UiAction::ToggleMode),
+                    BarHover::Minimize => set_floating_bar_visible(hwnd, false),
                     BarHover::Close => emit_action(UiAction::Quit),
                     BarHover::None => {}
                 }
@@ -1639,15 +1985,22 @@ unsafe fn refresh_status_bar(hwnd: HWND) {
         cell.borrow()
             .as_ref()
             .and_then(|arc| {
-                arc.lock()
-                    .ok()
-                    .map(|m| (m.show_status_bar, m.chinese_mode, m.bar_hover))
+                arc.lock().ok().map(|m| {
+                    (
+                        m.tray_enabled,
+                        m.show_status_bar,
+                        m.chinese_mode,
+                        m.bar_hover,
+                    )
+                })
             })
     });
 
-    let Some((show, chinese_mode, hover)) = snapshot else {
+    let Some((tray_enabled, show, chinese_mode, hover)) = snapshot else {
         return;
     };
+
+    sync_tray_icon(hwnd, tray_enabled, chinese_mode, false);
 
     if !show {
         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1742,9 +2095,32 @@ unsafe fn refresh_status_bar(hwnd: HWND) {
         scale,
     );
 
-    // 5. Rounded close `×` button with soft coral hover circle.
+    // 5. Collapse-to-taskbar `—` button.
+    let min_cx = card_rc.left as f32 + BAR_MINIMIZE_CENTER_X * scale;
+    let btn_r = 11.0 * scale;
+    let min_rc = RECT {
+        left: (min_cx - btn_r).round() as i32,
+        top: (mid_y - btn_r).round() as i32,
+        right: (min_cx + btn_r).round() as i32,
+        bottom: (mid_y + btn_r).round() as i32,
+    };
+    if hover == BarHover::Minimize {
+        canvas.fill_round_rect(
+            min_rc.left as f32,
+            min_rc.top as f32,
+            min_rc.right as f32,
+            min_rc.bottom as f32,
+            btn_r,
+            theme::HOVER_PILL,
+        );
+        canvas.draw_minimize_icon(min_cx, mid_y, 8.6 * scale, theme::ICON_HOVER);
+    } else {
+        canvas.draw_minimize_icon(min_cx, mid_y, 8.6 * scale, theme::ICON_NORMAL);
+    }
+
+    // 6. Rounded close `×` button with soft coral hover circle.
     let close_cx = card_rc.left as f32 + BAR_CLOSE_CENTER_X * scale;
-    let close_r = 11.0 * scale;
+    let close_r = btn_r;
     let close_rc = RECT {
         left: (close_cx - close_r).round() as i32,
         top: (mid_y - close_r).round() as i32,
@@ -1774,6 +2150,7 @@ unsafe fn refresh_status_bar(hwnd: HWND) {
                 m.bar_card_rect = card_rc;
                 m.bar_card_radius = card_radius;
                 m.bar_toggle_rect = toggle_rc;
+                m.bar_minimize_rect = min_rc;
                 m.bar_close_rect = close_rc;
             }
         }

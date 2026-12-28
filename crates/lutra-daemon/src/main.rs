@@ -8,6 +8,8 @@ mod candidate_window;
 mod pipe_server;
 #[cfg(windows)]
 mod portable;
+#[cfg(target_os = "macos")]
+mod mac_bridge;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ui_render;
 
@@ -82,7 +84,22 @@ fn acquire_singleton_mutex() -> Option<MutexGuard> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn main() {
+    if std::env::args().any(|a| a == "--stdio") {
+        if let Err(err) = mac_bridge::run_stdio_bridge() {
+            eprintln!("mac stdio bridge exited with error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    eprintln!(
+        "Run `./scripts/start-mac.sh` to launch the macOS Lutra window, \
+         or pass `--stdio` for the engine bridge."
+    );
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn main() {
     eprintln!(
         "lutra-daemon targets Windows x64 (TSF Named Pipe server & --portable zero-admin hook mode). \

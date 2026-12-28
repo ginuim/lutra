@@ -22,9 +22,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyboardState, SendInput, ToUnicode, INPUT, INPUT_0, INPUT_KEYBOARD,
-    KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_LSHIFT, VK_MENU,
-    VK_RSHIFT, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, SendInput, ToUnicode, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_NUMLOCK, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::candidate_window::{CandidateWindowHandle, UiAction};
+use crate::candidate_window::{load_floating_bar_pref, CandidateWindowHandle, UiAction};
 use crate::pipe_server::load_daemon_engine;
 
 /// Signature tag placed in `dwExtraInfo` on every `SendInput` call so our own
@@ -57,6 +57,13 @@ thread_local! {
 
 pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
     let shift_toggle_enabled = std::env::args().any(|a| a == "--shift-toggle");
+    let show_floating_bar = if std::env::args().any(|a| a == "--float-bar") {
+        true
+    } else if std::env::args().any(|a| a == "--tray" || a == "--minimized") {
+        false
+    } else {
+        load_floating_bar_pref()
+    };
     let engine = load_daemon_engine();
 
     println!("============================================================");
@@ -66,14 +73,14 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
         engine.dict_entry_count(),
         engine.user_dict_entry_count()
     );
-    println!("  中/英文切换: 点击右下角状态条或候选栏上的 [中 / En] 按钮");
+    println!("  任务栏托盘: 左键切换中/英 · 双击或右键可显示/收起悬浮状态条");
     println!("  展开选词: 点击候选栏上的 [▾/▴] 或按 Tab；支持直接鼠标点击选词");
     if shift_toggle_enabled {
         println!("  已启用 --shift-toggle (轻按 Shift 也可切换)");
     } else {
         println!("  默认不拦截 Shift 键，避免与微信输入法等其它输入法冲突");
     }
-    println!("  关闭状态条右侧 [×] 或本控制台窗口即可干净退出。");
+    println!("  在托盘右键「退出小水獭」或关闭本控制台窗口即可干净退出。");
     println!("============================================================");
 
     let hook_thread_id = unsafe { GetCurrentThreadId() };
@@ -96,7 +103,7 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
     });
 
     ui.set_chinese_mode(true);
-    ui.enable_status_bar(on_action);
+    ui.enable_status_bar(on_action, show_floating_bar);
 
     PORTABLE_STATE.with(|cell| {
         *cell.borrow_mut() = Some(PortableState {
@@ -129,10 +136,11 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
         let _ = UnhookWindowsHookEx(hook);
     }
 
-    // Ensure user dictionary is flushed cleanly on exit.
+    // Ensure user dictionary is flushed and tray icon is removed cleanly on exit.
     PORTABLE_STATE.with(|cell| {
         if let Some(st) = cell.borrow_mut().as_mut() {
             st.engine.flush_user_dict();
+            st.ui.shutdown();
         }
     });
 
@@ -165,7 +173,7 @@ fn handle_ui_action(action: UiAction) {
                 }
                 println!(
                     "[Lutra] 切换为: {}",
-                    if next_mode { "中文拼音" } else { "英文直通" }
+                    if next_mode { "中文拼音" } else { "英文模式" }
                 );
             }
             UiAction::ToggleExpand => {
@@ -261,9 +269,34 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         }
 
         let modifiers = current_modifiers();
+        if modifiers.ctrl || modifiers.alt || is_win_down() {
+            return false;
+        }
+
         let ascii_char = vk_to_ascii(vk, kb.scanCode);
 
+        // Stay inside Lutra in English mode: swallow printable ASCII keys and inject
+        // them directly via KEYEVENTF_UNICODE so whichever Windows IME is active
+        // underneath (e.g. WeType / Microsoft Pinyin) never intercepts them.
+        if !st.engine.is_chinese_mode() {
+            if let Some(ch) = ascii_char.filter(|c| c.is_ascii_graphic()) {
+                let mut utf8 = [0u8; 4];
+                send_unicode_text(ch.encode_utf8(&mut utf8));
+                return true;
+            }
+            return false;
+        }
+
         if !st.engine.test_key(vk, ascii_char, modifiers) {
+            // Also keep uppercase English letters (Shift / Caps Lock) inside Lutra
+            // when not composing so the underlying IME cannot hijack them.
+            if !st.engine.is_composing() {
+                if let Some(ch) = ascii_char.filter(|c| c.is_ascii_alphabetic()) {
+                    let mut utf8 = [0u8; 4];
+                    send_unicode_text(ch.encode_utf8(&mut utf8));
+                    return true;
+                }
+            }
             return false;
         }
 
@@ -299,15 +332,21 @@ unsafe fn current_modifiers() -> Modifiers {
     }
 }
 
+unsafe fn is_win_down() -> bool {
+    (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+        || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0
+}
+
 unsafe fn vk_to_ascii(vk_code: u16, scan_code: u32) -> Option<char> {
     let mut key_state = [0u8; 256];
-    if GetKeyboardState(&mut key_state).is_err() {
-        return None;
-    }
     if (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 {
         key_state[VK_SHIFT.0 as usize] = 0x80;
-    } else {
-        key_state[VK_SHIFT.0 as usize] = 0x00;
+    }
+    if (GetKeyState(VK_CAPITAL.0 as i32) as u16 & 0x0001) != 0 {
+        key_state[VK_CAPITAL.0 as usize] = 0x01;
+    }
+    if (GetKeyState(VK_NUMLOCK.0 as i32) as u16 & 0x0001) != 0 {
+        key_state[VK_NUMLOCK.0 as usize] = 0x01;
     }
     let mut out_utf16 = [0u16; 4];
     let written = ToUnicode(vk_code as u32, scan_code, Some(&key_state), &mut out_utf16, 0);
