@@ -42,11 +42,16 @@ impl CompositeReranker {
         self
     }
 
-    /// Default offline pipeline: lightweight Bigram + pure-Rust character GRU LM.
+    /// Default offline pipeline: smoothed Bigram LM + optional trained neural LM.
+    ///
+    /// Note: The built-in lightweight GRU ships with placeholder weights for zero-dependency
+    /// smoke testing and benchmarking. It is weighted at `0.0` by default so untrained
+    /// weights do not inject noise into candidate rankings. Load trained `LTRM` weights
+    /// (or `--features onnx`) to enable active neural reranking.
     pub fn default_offline() -> Self {
         Self::new()
-            .with_component(0.55, Box::new(ngram::NgramReranker::with_builtin()))
-            .with_component(0.45, Box::new(neural::CharRnnReranker::builtin_lightweight()))
+            .with_component(1.0, Box::new(ngram::NgramReranker::with_builtin()))
+            .with_component(0.0, Box::new(neural::CharRnnReranker::builtin_lightweight()))
     }
 }
 

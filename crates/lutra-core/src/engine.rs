@@ -371,6 +371,8 @@ impl LutraEngine {
         let mut pool: Vec<RankedCandidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
+        let primary_is_full = paths[0].iter().all(|t| t.is_full_syllable);
+
         for (path_idx, tokens) in paths.iter().enumerate() {
             let path_penalty = -(path_idx as f32) * 0.4;
             let full_key = tokens
@@ -378,8 +380,8 @@ impl LutraEngine {
                 .map(|t| t.text.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
-
             let norm = (tokens.len().max(1)) as f32;
+            let all_full = tokens.iter().all(|t| t.is_full_syllable);
 
             // 1) Whole-span exact match (normalized to per-syllable scale + whole-word bonus).
             for entry in self.dict.lookup_exact(tokens).iter().take(12) {
@@ -396,7 +398,10 @@ impl LutraEngine {
             }
 
             // 2) Initial-only abbreviation match (e.g., "nh" -> "你好").
-            if tokens.len() >= 2 && tokens.iter().any(|t| !t.is_full_syllable) {
+            // Only activate when the primary segmentation is NOT already a full-syllable
+            // sequence, so valid inputs like `shui` or `woshishui` are never hijacked by
+            // accidental abbreviations like `sh` -> `时候` or `wssh` -> `网上生活`.
+            if !primary_is_full && tokens.len() >= 2 && tokens.iter().any(|t| !t.is_full_syllable) {
                 for entry in self.dict.lookup_abbr(tokens).iter().take(8) {
                     if seen.insert(entry.word.clone()) {
                         let boost = self.user_dict.boost_score(&entry.pinyin, &entry.word);
@@ -412,8 +417,9 @@ impl LutraEngine {
             }
 
             // 3) Full-sentence lattice beam search for multi-syllable input.
-            if tokens.len() >= 2 {
-                for (sentence, lattice_score) in self.decode_sentence_beam(tokens, 6) {
+            // Skip degraded abbreviation paths when a clean full-syllable parse exists.
+            if tokens.len() >= 2 && (!primary_is_full || all_full) {
+                for (sentence, lattice_score) in self.decode_sentence_beam(tokens, 10) {
                     if seen.insert(sentence.clone()) {
                         let boost = self.user_dict.boost_score(&full_key, &sentence);
                         pool.push(RankedCandidate {
