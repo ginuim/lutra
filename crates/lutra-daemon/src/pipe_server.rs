@@ -48,7 +48,7 @@ impl DaemonState {
     }
 }
 
-fn load_daemon_engine() -> LutraEngine {
+pub fn load_daemon_engine() -> LutraEngine {
     let mut candidates = Vec::new();
     if let Ok(env_path) = std::env::var("LUTRA_DICT_PATH") {
         candidates.push(std::path::PathBuf::from(env_path));

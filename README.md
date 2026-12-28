@@ -73,22 +73,29 @@ cargo run --release -p lutra-cli
 cargo run --release -p lutra-cli -- --bench
 ```
 
-## Windows 64 位构建与注册（M2）
+## Windows 64 位使用方式
 
-在 Windows 64 位环境（或直接从 GitHub Actions Artifact 下载编译产物）：
+### 方式一：免注册、零管理员权限绿色体验模式（推荐先试）
+
+适合没有管理员权限的办公电脑，下载 [Releases](https://github.com/ginuim/lutra/releases) 或 Actions 中的 `lutra-windows-x64-portable.zip` 解压后：
+
+1. 直接双击 **`start-portable.bat`**（或命令行执行 `lutra-daemon.exe --portable`）；
+2. 切到记事本 / 浏览器 / 聊天窗口直接打拼音即可体验（自带 55 万词离线词库 + 纯 Rust GRU 神经重排）；
+3. **轻按 `Shift` 键**切换中文 / 英文模式，关闭黑色控制台窗口即干净退出，不改注册表、不留残留。
+
+### 方式二：正式 TSF 输入法模式（需管理员权限）
+
+正式在系统语言栏与 UWP 应用中启用完整 TSF 输入法：
 
 ```powershell
-# 1. 编译 Release 产物
-cargo build --release --workspace
+# 1. 启动后台引擎守护进程
+.\lutra-daemon.exe
 
-# 2. 启动后台引擎守护进程
-.\target\release\lutra-daemon.exe
-
-# 3. 以管理员身份注册 64 位 TSF COM DLL
-regsvr32 .\target\release\lutra_tsf.dll
+# 2. 以管理员身份注册 64 位 TSF COM DLL
+regsvr32 .\lutra_tsf.dll
 
 # 卸载时执行：
-regsvr32 /u .\target\release\lutra_tsf.dll
+regsvr32 /u .\lutra_tsf.dll
 ```
 
 ## License

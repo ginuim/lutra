@@ -1,9 +1,14 @@
-name: CI
+name: CI & Package
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   windows-x64:
@@ -22,18 +27,39 @@ jobs:
       - name: Run workspace unit tests
         run: cargo test --workspace
 
-      - name: Build Windows x64 release binaries (TSF DLL + Daemon + CLI)
+      - name: Build Windows x64 release binaries
         run: cargo build --release --workspace
 
-      - name: Run M1 latency benchmark
+      - name: Build rime-ice offline binary dictionary (lutra.ltrd)
+        shell: pwsh
+        run: .\scripts\build-rime-ice-dict.ps1
+
+      - name: Run M1 latency benchmark (with 550k lexicon)
         run: cargo run --release -p lutra-cli -- --bench
 
-      - name: Upload Windows x64 artifacts
+      - name: Assemble Windows x64 portable package
+        shell: pwsh
+        run: |
+          $dist = "dist\lutra-windows-x64"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item "target\release\lutra-daemon.exe" $dist
+          Copy-Item "target\release\lutra_tsf.dll" $dist
+          Copy-Item "target\release\lutra-cli.exe" $dist
+          Copy-Item "target\release\lutra-dict-builder.exe" $dist
+          Copy-Item "data\lutra.ltrd" $dist
+          Copy-Item "scripts\start-portable.bat" $dist
+          Copy-Item "README.md" $dist
+          Compress-Archive -Path "$dist\*" -DestinationPath "dist\lutra-windows-x64-portable.zip" -Force
+
+      - name: Upload Windows x64 portable artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lutra-windows-x64
-          path: |
-            target/release/lutra_tsf.dll
-            target/release/lutra-daemon.exe
-            target/release/lutra-cli.exe
-            target/release/lutra-dict-builder.exe
+          name: lutra-windows-x64-portable
+          path: dist/lutra-windows-x64-portable.zip
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/lutra-windows-x64-portable.zip
+          generate_release_notes: true

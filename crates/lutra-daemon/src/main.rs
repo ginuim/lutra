@@ -1,11 +1,13 @@
 //! `lutra-daemon`: single-instance local process hosting `lutra-core`,
-//! the Named Pipe IPC server (AppContainer/UWP compatible), and the
-//! non-activating candidate popup window.
+//! the Named Pipe IPC server (AppContainer/UWP compatible), the non-activating
+//! candidate popup window, and the zero-admin `--portable` preview mode.
 
 #[cfg(windows)]
 mod candidate_window;
 #[cfg(windows)]
 mod pipe_server;
+#[cfg(windows)]
+mod portable;
 
 #[cfg(windows)]
 fn main() {
@@ -34,9 +36,17 @@ fn main() {
         }
     };
 
-    tracing::info!("Starting Lutra IME daemon (64-bit, 100% offline)");
-
+    let portable_mode = std::env::args().any(|a| a == "--portable" || a == "-p");
     let ui = candidate_window::CandidateWindowHandle::spawn();
+
+    if portable_mode {
+        if let Err(err) = portable::run_portable(ui) {
+            eprintln!("Portable mode exited with error: {err}");
+        }
+        return;
+    }
+
+    tracing::info!("Starting Lutra IME daemon (64-bit TSF backend, 100% offline)");
     if let Err(err) = pipe_server::run_server(ui) {
         tracing::error!("Pipe server exited with error: {err}");
     }
@@ -73,7 +83,7 @@ fn acquire_singleton_mutex() -> Option<MutexGuard> {
 #[cfg(not(windows))]
 fn main() {
     eprintln!(
-        "lutra-daemon targets Windows x64 (Named Pipe + Win32 candidate window). \
+        "lutra-daemon targets Windows x64 (TSF Named Pipe server & --portable zero-admin hook mode). \
          Use `cargo run -p lutra-cli` on macOS/Linux to test and benchmark lutra-core."
     );
 }
