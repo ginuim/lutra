@@ -8,6 +8,8 @@ mod candidate_window;
 mod pipe_server;
 #[cfg(windows)]
 mod portable;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod ui_render;
 
 #[cfg(windows)]
 fn main() {
