@@ -48,6 +48,7 @@ jobs:
           Copy-Item "data\lutra.ltrd" $dist
           Copy-Item "scripts\start-portable.bat" $dist
           Copy-Item "README.md" $dist
+          Copy-Item "THIRD_PARTY_NOTICES.md" $dist
           Compress-Archive -Path "$dist\*" -DestinationPath "dist\lutra-windows-x64-portable.zip" -Force
 
       - name: Upload Windows x64 portable artifact
