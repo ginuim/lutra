@@ -4,9 +4,11 @@
 //! from mutating key execution (`process_key`, matching TSF `OnKeyDown`).
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use lutra_protocol::{CandidateItem, CandidateState, Modifiers};
 
+use crate::config::LutraConfig;
 use crate::dict::Dictionary;
 use crate::lm::{CompositeReranker, Reranker};
 use crate::pinyin::{format_preedit, segment_pinyin, PinyinToken};
@@ -55,8 +57,17 @@ struct RankedCandidate {
     final_score: f32,
 }
 
+/// A loaded, active overlay dictionary pack (e.g. 泰康词库, 部门词库).
+#[derive(Debug)]
+pub struct LoadedOverlay {
+    pub id: String,
+    pub weight: f32,
+    pub dict: Dictionary,
+}
+
 pub struct LutraEngine {
     dict: Dictionary,
+    overlays: Vec<LoadedOverlay>,
     user_dict: UserDictionary,
     reranker: Box<dyn Reranker>,
     /// True = Chinese pinyin mode; False = direct English passthrough.
@@ -101,6 +112,58 @@ impl LutraEngine {
 
     pub fn dict_entry_count(&self) -> usize {
         self.dict.entry_count()
+            + self
+                .overlays
+                .iter()
+                .map(|o| o.dict.entry_count())
+                .sum::<usize>()
+    }
+
+    pub fn base_dict_entry_count(&self) -> usize {
+        self.dict.entry_count()
+    }
+
+    pub fn active_overlay_count(&self) -> usize {
+        self.overlays.len()
+    }
+
+    pub fn dictionary(&self) -> &Dictionary {
+        &self.dict
+    }
+
+    /// Replace active overlay dictionaries immediately (hot-reload).
+    pub fn set_overlays(&mut self, overlays: Vec<LoadedOverlay>) {
+        self.overlays = overlays;
+        if self.is_composing() {
+            self.recompute_candidates();
+        }
+    }
+
+    /// Reload all enabled overlay dictionary packs listed in `config` from `dicts_dir`.
+    /// Returns warning strings for any pack that failed to load (without aborting other packs).
+    pub fn reload_overlays(&mut self, config: &LutraConfig, dicts_dir: &Path) -> Vec<String> {
+        let mut loaded = Vec::new();
+        let mut warnings = Vec::new();
+        for pack in &config.dictionaries {
+            if !pack.enabled {
+                continue;
+            }
+            let path = pack.resolve_path(dicts_dir);
+            match Dictionary::load_binary_file(&path) {
+                Ok(dict) => loaded.push(LoadedOverlay {
+                    id: pack.id.clone(),
+                    weight: pack.weight,
+                    dict,
+                }),
+                Err(err) => warnings.push(format!(
+                    "failed to load overlay dict '{}' ({}): {err}",
+                    pack.name,
+                    path.display()
+                )),
+            }
+        }
+        self.set_overlays(loaded);
+        warnings
     }
 
     /// Attach a persistent user dictionary file (loads existing counts immediately).
@@ -122,6 +185,7 @@ impl LutraEngine {
     pub fn with_components(dict: Dictionary, reranker: Box<dyn Reranker>) -> Self {
         Self {
             dict,
+            overlays: Vec::new(),
             user_dict: UserDictionary::new(),
             reranker,
             chinese_mode: true,
@@ -645,7 +709,32 @@ impl LutraEngine {
                 }
             }
 
-            // 1) Whole-span exact match (normalized to per-syllable scale + whole-word bonus).
+            // 1) Whole-span exact match: active overlay packs first (so enterprise/domain
+            // dicts like 泰康词库 rank reliably), then base dictionary.
+            let base_log_total = (self.dict.total_freq().max(1.0) as f32).ln();
+            for overlay in &self.overlays {
+                let w = overlay.weight.clamp(0.2, 20.0);
+                let domain_bonus = 1.2 + w.ln() * 1.4;
+                for entry in overlay.dict.lookup_exact(tokens).iter().take(24) {
+                    if seen.insert(entry.word.clone()) {
+                        let boost = self.user_dict.boost_score(&entry.pinyin, &entry.word);
+                        let norm_log_prob = (entry.freq * w).max(1.0).ln() - base_log_total;
+                        pool.push(RankedCandidate {
+                            text: entry.word.clone(),
+                            pinyin_key: entry.pinyin.clone(),
+                            covers_all: true,
+                            consumed_tokens: 0,
+                            base_score: (norm_log_prob / norm)
+                                + domain_bonus
+                                + boost
+                                + 1.5
+                                + path_penalty,
+                            final_score: 0.0,
+                        });
+                    }
+                }
+            }
+
             for entry in exact_entries.iter().take(36) {
                 if seen.insert(entry.word.clone()) {
                     let boost = self.user_dict.boost_score(&entry.pinyin, &entry.word);
@@ -684,6 +773,28 @@ impl LutraEngine {
                             base_score: -5.2 + boost + 0.8 + path_penalty,
                             final_score: 0.0,
                         });
+                    }
+                }
+                for overlay in &self.overlays {
+                    let w = overlay.weight.clamp(0.2, 20.0);
+                    let domain_bonus = 1.0 + w.ln() * 1.2;
+                    for entry in overlay.dict.lookup_abbr(tokens).iter().take(8) {
+                        if seen.insert(entry.word.clone()) {
+                            let boost = self.user_dict.boost_score(&entry.pinyin, &entry.word);
+                            let norm_log_prob = (entry.freq * w).max(1.0).ln() - base_log_total;
+                            pool.push(RankedCandidate {
+                                text: entry.word.clone(),
+                                pinyin_key: entry.pinyin.clone(),
+                                covers_all: true,
+                                consumed_tokens: 0,
+                                base_score: (norm_log_prob / norm)
+                                    + domain_bonus
+                                    + boost
+                                    + 0.6
+                                    + path_penalty,
+                                final_score: 0.0,
+                            });
+                        }
                     }
                 }
                 for entry in self.dict.lookup_abbr(tokens).iter().take(8) {
@@ -864,6 +975,31 @@ impl LutraEngine {
                         (e.word.clone(), e.log_prob + boost + word_bonus)
                     })
                     .collect();
+
+                // Inject enabled overlay dictionary spans so enterprise terms (e.g. 泰康之家)
+                // participate natively in full-sentence beam decoding.
+                if !self.overlays.is_empty() {
+                    let base_log_total = (self.dict.total_freq().max(1.0) as f32).ln();
+                    let word_bonus = ((j - i) as f32 - 1.0) * 1.1;
+                    for overlay in &self.overlays {
+                        let w = overlay.weight.clamp(0.2, 20.0);
+                        let domain_bonus = 1.2 + w.ln() * 1.4;
+                        for e in overlay.dict.lookup_exact(span).iter().take(3) {
+                            let norm_log_prob = (e.freq * w).max(1.0).ln() - base_log_total;
+                            let boost = self.user_dict.boost_score(&e.pinyin, &e.word);
+                            let score = norm_log_prob + domain_bonus + boost + word_bonus;
+                            if let Some(existing) =
+                                span_hits.iter_mut().find(|(word, _)| word == &e.word)
+                            {
+                                if score > existing.1 {
+                                    existing.1 = score;
+                                }
+                            } else {
+                                span_hits.push((e.word.clone(), score));
+                            }
+                        }
+                    }
+                }
 
                 // Inject user-learned phrases for this span so custom words (e.g. 陈董)
                 // also participate seamlessly inside full-sentence beam decoding.
@@ -1225,5 +1361,96 @@ mod tests {
             "expected 王棕 after consecutive picks, got {:?}",
             wz.iter().map(|c| &c.text).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn imports_and_hot_toggles_enterprise_overlay_dictionary() {
+        let tmp_dir = std::env::temp_dir().join(format!("lutra_overlay_test_{}", std::process::id()));
+        let dicts_dir = tmp_dir.join("dicts");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut engine = LutraEngine::new();
+        // Seed single chars needed to auto-derive pinyin for a plain-text Chinese word list.
+        engine.dictionary_mut().load_tsv_str(
+            "tai\t泰\t8000\n\
+             kang\t康\t8000\n\
+             zhi\t之\t8000\n\
+             jia\t家\t8000\n\
+             jian\t健\t8000\n\
+             bao\t保\t8000\n\
+             tong\t通\t8000\n",
+            1.0,
+        );
+        engine.dictionary_mut().finalize();
+
+        // Plain UTF-8 word list + TSV mixed format (mimicking enterprise Taikang lexicon).
+        let src_path = tmp_dir.join("taikang.txt");
+        std::fs::write(
+            &src_path,
+            "\u{FEFF}# 泰康企业词库\n\
+             泰康之家\n\
+             健保通\t9000\n\
+             xing fu you yue\t幸福有约\t8500\n",
+        )
+        .unwrap();
+
+        let mut cfg = LutraConfig::default();
+        let meta = cfg
+            .import_dict_pack(
+                &src_path,
+                &dicts_dir,
+                engine.dictionary(),
+                Some("泰康词库"),
+                Some("企业词库"),
+                2.5,
+            )
+            .unwrap();
+        assert_eq!(meta.name, "泰康词库");
+        assert_eq!(meta.entry_count, 3);
+        assert_eq!(meta.sha256.len(), 64);
+
+        // Reload with pack enabled -> all 3 terms should rank #1 & work via initials and sentences.
+        let warns = engine.reload_overlays(&cfg, &dicts_dir);
+        assert!(warns.is_empty());
+        assert_eq!(engine.active_overlay_count(), 1);
+        assert_eq!(
+            engine.query("taikangzhijia").first().map(|c| c.text.as_str()),
+            Some("泰康之家")
+        );
+        assert_eq!(
+            engine.query("jianbaotong").first().map(|c| c.text.as_str()),
+            Some("健保通")
+        );
+        assert_eq!(
+            engine.query("xingfuyouyue").first().map(|c| c.text.as_str()),
+            Some("幸福有约")
+        );
+        assert!(engine
+            .query("tkzj")
+            .iter()
+            .any(|c| c.text == "泰康之家"));
+        assert!(engine
+            .query("womentaikangzhijia")
+            .iter()
+            .any(|c| c.text.contains("泰康之家")));
+
+        // Disable pack -> hot reload removes overlay candidates immediately.
+        assert!(cfg.set_dict_enabled(&meta.id, false));
+        let warns2 = engine.reload_overlays(&cfg, &dicts_dir);
+        assert!(warns2.is_empty());
+        assert_eq!(engine.active_overlay_count(), 0);
+        assert!(!engine
+            .query("xingfuyouyue")
+            .iter()
+            .any(|c| c.text == "幸福有约"));
+
+        // Delete pack -> file removed cleanly.
+        let pack_file = meta.resolve_path(&dicts_dir);
+        assert!(pack_file.exists());
+        assert!(cfg.remove_dict_pack(&meta.id, &dicts_dir));
+        assert!(!pack_file.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

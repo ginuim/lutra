@@ -56,6 +56,48 @@ struct EngineState {
     var candidates: [String] = []
 }
 
+struct DictPackConfig {
+    var id: String
+    var name: String
+    var category: String
+    var enabled: Bool
+    var weight: Double
+    var file: String
+    var entryCount: Int
+    var version: String
+    var sha256: String
+    var source: String
+}
+
+struct AppConfig {
+    var baseEntries: Int = 0
+    var activeOverlays: Int = 0
+    var totalEntries: Int = 0
+    var dictsDir: String = ""
+    var toggleHotkey: String = "shift"
+    var inputScheme: String = "pinyin"
+    var dictionaries: [DictPackConfig] = []
+}
+
+let kToggleHotkeyOptions: [(id: String, label: String)] = [
+    ("shift", "轻按 Shift（左/右均可）"),
+    ("lshift", "仅轻按左 Shift"),
+    ("rshift", "仅轻按右 Shift"),
+    ("ctrl", "轻按 Ctrl（左/右均可）"),
+    ("lctrl", "仅轻按左 Ctrl"),
+    ("rctrl", "仅轻按右 Ctrl"),
+    ("ctrl_space", "Ctrl + Space（组合键）"),
+    ("disabled", "禁用快捷键切换"),
+]
+
+let kDictCategories: [String] = ["企业词库", "部门词库", "个人词库", "通用词库"]
+let kDictWeights: [(label: String, value: Double)] = [
+    ("2.5（推荐 · 企业词优先）", 2.5),
+    ("4.0（高优 · 强置顶）", 4.0),
+    ("1.5（温和加权）", 1.5),
+    ("1.0（标准权重）", 1.0),
+]
+
 final class LutraBridge {
     private let process = Process()
     private let stdinPipe = Pipe()
@@ -114,6 +156,90 @@ final class LutraBridge {
     func selectCandidate(_ idx: Int) -> EngineState { query("SELECT \(idx)\n") }
     func reset() -> EngineState { query("RESET\n") }
     func breakPhrase() { _ = query("BREAK_PHRASE\n") }
+
+    func getConfig() -> (AppConfig?, String?) {
+        queryConfig("GET_CONFIG\n")
+    }
+
+    func setHotkey(_ id: String) -> (AppConfig?, String?) {
+        queryConfig("SET_HOTKEY\t\(escape(id))\n")
+    }
+
+    func importDict(path: String, name: String, category: String, weight: Double) -> (AppConfig?, String?) {
+        let wStr = String(format: "%.2f", weight)
+        return queryConfig("IMPORT_DICT\t\(escape(path))\t\(escape(name))\t\(escape(category))\t\(wStr)\n")
+    }
+
+    func toggleDict(id: String, enabled: Bool) -> (AppConfig?, String?) {
+        queryConfig("TOGGLE_DICT\t\(escape(id))\t\(enabled ? 1 : 0)\n")
+    }
+
+    func removeDict(id: String) -> (AppConfig?, String?) {
+        queryConfig("REMOVE_DICT\t\(escape(id))\n")
+    }
+
+    private func queryConfig(_ cmd: String) -> (AppConfig?, String?) {
+        sendRaw(cmd)
+        guard let line = readLine() else { return (nil, "引擎未响应") }
+        if line.hasPrefix("ERR\t") {
+            let err = unescape(String(line.dropFirst(4)))
+            return (nil, err)
+        }
+        guard let cfg = parseConfig(line) else {
+            return (nil, "配置解析失败")
+        }
+        dictEntryCount = cfg.totalEntries
+        return (cfg, nil)
+    }
+
+    private func escape(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        for ch in s {
+            switch ch {
+            case "\\": out.append("\\\\")
+            case "\t": out.append("\\t")
+            case "\n": out.append("\\n")
+            case "\r": out.append("\\r")
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
+    private func parseConfig(_ line: String) -> AppConfig? {
+        let parts = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 6, parts[0] == "CONFIG" else { return nil }
+        var cfg = AppConfig()
+        cfg.baseEntries = Int(parts[1]) ?? 0
+        cfg.activeOverlays = Int(parts[2]) ?? 0
+        cfg.totalEntries = Int(parts[3]) ?? 0
+        cfg.dictsDir = unescape(parts[4])
+        let jsonStr = unescape(parts[5])
+        if let data = jsonStr.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let hk = root["toggle_hotkey"] as? String { cfg.toggleHotkey = hk }
+            if let sc = root["input_scheme"] as? String { cfg.inputScheme = sc }
+            if let arr = root["dictionaries"] as? [[String: Any]] {
+                cfg.dictionaries = arr.compactMap { item in
+                    guard let id = item["id"] as? String else { return nil }
+                    return DictPackConfig(
+                        id: id,
+                        name: (item["name"] as? String) ?? id,
+                        category: (item["category"] as? String) ?? "自定义词库",
+                        enabled: (item["enabled"] as? Bool) ?? true,
+                        weight: (item["weight"] as? Double) ?? 2.5,
+                        file: (item["file"] as? String) ?? "",
+                        entryCount: (item["entry_count"] as? Int) ?? 0,
+                        version: (item["version"] as? String) ?? "1.0.0",
+                        sha256: (item["sha256"] as? String) ?? "",
+                        source: (item["source"] as? String) ?? "local_import"
+                    )
+                }
+            }
+        }
+        return cfg
+    }
 
     private func query(_ cmd: String) -> EngineState {
         sendRaw(cmd)
@@ -688,6 +814,7 @@ final class StatusBarView: NSView {
     var otterImage: NSImage?
     var onToggleMode: (() -> Void)?
     var onMinimize: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
     var onQuit: (() -> Void)?
 
     private var hoverToggle = false
@@ -768,6 +895,14 @@ final class StatusBarView: NSView {
         minItem.target = self
         menu.addItem(minItem)
 
+        let settingsItem = NSMenuItem(
+            title: "设置（词库 / 快捷键）…",
+            action: #selector(handleContextSettings),
+            keyEquivalent: ""
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(
@@ -783,6 +918,7 @@ final class StatusBarView: NSView {
 
     @objc private func handleContextToggle() { onToggleMode?() }
     @objc private func handleContextMinimize() { onMinimize?() }
+    @objc private func handleContextSettings() { onOpenSettings?() }
     @objc private func handleContextQuit() { onQuit?() }
 
     override func mouseDragged(with event: NSEvent) {
@@ -866,11 +1002,17 @@ final class StatusBarView: NSView {
 
 final class LutraTextView: NSTextView {
     var onKey: ((NSEvent) -> Bool)?
-    var onShiftTap: (() -> Void)?
-    private var shiftSoloPending = false
+    var onToggleHotkey: (() -> Void)?
+    var toggleHotkeyMode: String = "shift"
+    private var soloPendingKeyCode: UInt16?
 
     override func keyDown(with event: NSEvent) {
-        shiftSoloPending = false
+        soloPendingKeyCode = nil
+        let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
+        if toggleHotkeyMode == "ctrl_space" && event.keyCode == 49 && mods == [.control] {
+            onToggleHotkey?()
+            return
+        }
         if let handler = onKey, handler(event) {
             return
         }
@@ -878,19 +1020,37 @@ final class LutraTextView: NSTextView {
     }
 
     override func flagsChanged(with event: NSEvent) {
-        let isShiftKey = event.keyCode == 56 || event.keyCode == 60
+        let kc = event.keyCode
         let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
-        if isShiftKey {
-            if mods == [.shift] {
-                shiftSoloPending = true
-            } else if mods.isEmpty && shiftSoloPending {
-                shiftSoloPending = false
-                onShiftTap?()
+        let targetFlag: NSEvent.ModifierFlags?
+        switch toggleHotkeyMode {
+        case "shift":
+            targetFlag = (kc == 56 || kc == 60) ? .shift : nil
+        case "lshift":
+            targetFlag = (kc == 56) ? .shift : nil
+        case "rshift":
+            targetFlag = (kc == 60) ? .shift : nil
+        case "ctrl":
+            targetFlag = (kc == 59 || kc == 62) ? .control : nil
+        case "lctrl":
+            targetFlag = (kc == 59) ? .control : nil
+        case "rctrl":
+            targetFlag = (kc == 62) ? .control : nil
+        default:
+            targetFlag = nil
+        }
+
+        if let flag = targetFlag {
+            if mods == [flag] {
+                soloPendingKeyCode = kc
+            } else if mods.isEmpty && soloPendingKeyCode == kc {
+                soloPendingKeyCode = nil
+                onToggleHotkey?()
             } else {
-                shiftSoloPending = false
+                soloPendingKeyCode = nil
             }
         } else {
-            shiftSoloPending = false
+            soloPendingKeyCode = nil
         }
         super.flagsChanged(with: event)
     }
@@ -925,6 +1085,367 @@ final class LutraTextView: NSTextView {
     }
 }
 
+// MARK: - Native Settings Window
+
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    private let bridge: LutraBridge
+    private let onConfigUpdated: (AppConfig) -> Void
+    private var window: NSWindow!
+    private var hotkeyPopup: NSPopUpButton!
+    private var summaryLabel: NSTextField!
+    private var listStack: NSStackView!
+    private var nameField: NSTextField!
+    private var categoryPopup: NSPopUpButton!
+    private var weightPopup: NSPopUpButton!
+    private var statusLabel: NSTextField!
+    private var currentConfig = AppConfig()
+
+    init(bridge: LutraBridge, onConfigUpdated: @escaping (AppConfig) -> Void) {
+        self.bridge = bridge
+        self.onConfigUpdated = onConfigUpdated
+        super.init()
+        buildWindow()
+    }
+
+    func show(config: AppConfig) {
+        applyConfig(config)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func buildWindow() {
+        let w: CGFloat = 620
+        let h: CGFloat = 580
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: w, height: h),
+            styleMask: [.titled, .closable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "小水獭输入法 Lutra · 设置"
+        window.backgroundColor = Theme.editorBg
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+        root.wantsLayer = true
+        root.layer?.backgroundColor = Theme.editorBg.cgColor
+        window.contentView = root
+
+        let pad: CGFloat = 20
+        let cardW = w - pad * 2
+        var y = h - 20
+
+        // --- Card 1: 快捷键设置 ---
+        let card1H: CGFloat = 104
+        y -= card1H
+        let card1 = makeCard(frame: NSRect(x: pad, y: y, width: cardW, height: card1H))
+        root.addSubview(card1)
+
+        let sec1 = makeTitle("一、快捷键设置（中 / 英文切换）", frame: NSRect(x: 16, y: card1H - 30, width: cardW - 32, height: 20))
+        card1.addSubview(sec1)
+
+        let hkLabel = makeLabel("切换快捷键：", frame: NSRect(x: 16, y: card1H - 64, width: 92, height: 22))
+        card1.addSubview(hkLabel)
+
+        hotkeyPopup = NSPopUpButton(frame: NSRect(x: 108, y: card1H - 68, width: 250, height: 28), pullsDown: false)
+        for opt in kToggleHotkeyOptions {
+            hotkeyPopup.addItem(withTitle: opt.label)
+        }
+        hotkeyPopup.target = self
+        hotkeyPopup.action = #selector(handleHotkeyChanged)
+        card1.addSubview(hotkeyPopup)
+
+        let hkHint = makeHint("单按 Shift / Ctrl 在松开时切换；Ctrl + Space 将直接拦截组合键。修改立即生效。", frame: NSRect(x: 16, y: 12, width: cardW - 32, height: 18))
+        card1.addSubview(hkHint)
+
+        y -= 14
+
+        // --- Card 2: 输入方案 ---
+        let card2H: CGFloat = 68
+        y -= card2H
+        let card2 = makeCard(frame: NSRect(x: pad, y: y, width: cardW, height: card2H))
+        root.addSubview(card2)
+
+        let sec2 = makeTitle("二、输入方案", frame: NSRect(x: 16, y: card2H - 28, width: cardW - 32, height: 20))
+        card2.addSubview(sec2)
+
+        let schemeDesc = makeLabel("当前方案：全拼   ·   双拼（小鹤 / 微软 / 自然码）与 五笔 86/98 将在后续阶段接入", frame: NSRect(x: 16, y: 14, width: cardW - 32, height: 20))
+        schemeDesc.textColor = Theme.editorHint
+        card2.addSubview(schemeDesc)
+
+        y -= 14
+
+        // --- Card 3: 词库管理 ---
+        let card3H = y - 48
+        y -= card3H
+        let card3 = makeCard(frame: NSRect(x: pad, y: y, width: cardW, height: card3H))
+        root.addSubview(card3)
+
+        let sec3 = makeTitle("三、词库管理（泰康词库 / 部门词库 / 自定义词库）", frame: NSRect(x: 16, y: card3H - 30, width: cardW - 32, height: 20))
+        card3.addSubview(sec3)
+
+        summaryLabel = makeHint("", frame: NSRect(x: 16, y: card3H - 52, width: cardW - 32, height: 18))
+        card3.addSubview(summaryLabel)
+
+        // Scrollable pack list
+        let scrollH = card3H - 150
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 92, width: cardW - 32, height: max(110, scrollH)))
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = true
+        scroll.backgroundColor = Theme.editorBg
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = 8
+        scroll.layer?.borderWidth = 1
+        scroll.layer?.borderColor = Theme.divider.cgColor
+
+        let docContainer = FlippedClipView(frame: NSRect(x: 0, y: 0, width: cardW - 34, height: max(110, scrollH)))
+        listStack = NSStackView(frame: NSRect(x: 0, y: 0, width: cardW - 34, height: 10))
+        listStack.orientation = .vertical
+        listStack.alignment = .leading
+        listStack.spacing = 6
+        listStack.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+        docContainer.addSubview(listStack)
+        NSLayoutConstraint.activate([
+            listStack.leadingAnchor.constraint(equalTo: docContainer.leadingAnchor),
+            listStack.trailingAnchor.constraint(equalTo: docContainer.trailingAnchor),
+            listStack.topAnchor.constraint(equalTo: docContainer.topAnchor),
+        ])
+        scroll.documentView = docContainer
+        card3.addSubview(scroll)
+
+        // Import metadata inputs
+        nameField = NSTextField(frame: NSRect(x: 16, y: 52, width: 170, height: 24))
+        nameField.placeholderString = "词库名称（留空取文件名）"
+        nameField.font = NSFont.systemFont(ofSize: 12)
+        card3.addSubview(nameField)
+
+        categoryPopup = NSPopUpButton(frame: NSRect(x: 194, y: 50, width: 112, height: 26), pullsDown: false)
+        for cat in kDictCategories { categoryPopup.addItem(withTitle: cat) }
+        card3.addSubview(categoryPopup)
+
+        weightPopup = NSPopUpButton(frame: NSRect(x: 312, y: 50, width: 174, height: 26), pullsDown: false)
+        for opt in kDictWeights { weightPopup.addItem(withTitle: opt.label) }
+        card3.addSubview(weightPopup)
+
+        // Buttons row
+        let importBtn = NSButton(title: "导入词库…", target: self, action: #selector(handleImportClicked))
+        importBtn.bezelStyle = .rounded
+        importBtn.contentTintColor = Theme.accentTop
+        importBtn.frame = NSRect(x: 16, y: 12, width: 116, height: 28)
+        card3.addSubview(importBtn)
+
+        let openDirBtn = NSButton(title: "在访达中打开词库目录", target: self, action: #selector(handleOpenDictsDir))
+        openDirBtn.bezelStyle = .rounded
+        openDirBtn.frame = NSRect(x: 142, y: 12, width: 172, height: 28)
+        card3.addSubview(openDirBtn)
+
+        let fmtHint = makeHint("支持 TSV / 纯汉字 .txt / Rime .dict.yaml / .ltrd", frame: NSRect(x: 324, y: 16, width: cardW - 340, height: 18))
+        card3.addSubview(fmtHint)
+
+        // Bottom status bar
+        statusLabel = makeHint("词库修改与快捷键切换均为毫秒级热加载，无需重启。", frame: NSRect(x: pad, y: 16, width: cardW, height: 20))
+        root.addSubview(statusLabel)
+    }
+
+    private func makeCard(frame: NSRect) -> NSView {
+        let v = NSView(frame: frame)
+        v.wantsLayer = true
+        v.layer?.backgroundColor = Theme.editorSurface.cgColor
+        v.layer?.cornerRadius = 12
+        v.layer?.borderWidth = 1
+        v.layer?.borderColor = Theme.cardBorder.cgColor
+        return v
+    }
+
+    private func makeTitle(_ text: String, frame: NSRect) -> NSTextField {
+        let f = NSTextField(labelWithString: text)
+        f.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        f.textColor = Theme.brandText
+        f.frame = frame
+        return f
+    }
+
+    private func makeLabel(_ text: String, frame: NSRect) -> NSTextField {
+        let f = NSTextField(labelWithString: text)
+        f.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        f.textColor = Theme.textNormal
+        f.frame = frame
+        return f
+    }
+
+    private func makeHint(_ text: String, frame: NSRect) -> NSTextField {
+        let f = NSTextField(labelWithString: text)
+        f.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        f.textColor = Theme.editorHint
+        f.frame = frame
+        return f
+    }
+
+    func applyConfig(_ cfg: AppConfig) {
+        currentConfig = cfg
+        if let idx = kToggleHotkeyOptions.firstIndex(where: { $0.id == cfg.toggleHotkey }) {
+            hotkeyPopup.selectItem(at: idx)
+        }
+        let extraEntries = cfg.dictionaries.filter { $0.enabled }.reduce(0) { $0 + $1.entryCount }
+        summaryLabel.stringValue = "基础离线词库：\(cfg.baseEntries) 条  ·  已启用扩展词库：\(cfg.activeOverlays) 个（+\(extraEntries) 条）  ·  总计：\(cfg.totalEntries) 条"
+        rebuildDictList()
+    }
+
+    private func rebuildDictList() {
+        for v in listStack.arrangedSubviews {
+            listStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+
+        let rowW: CGFloat = 528
+        if currentConfig.dictionaries.isEmpty {
+            let empty = NSTextField(labelWithString: "暂未导入扩展词库。点击下方「导入词库…」添加泰康词库、部门词库或自定义词表。")
+            empty.font = NSFont.systemFont(ofSize: 12)
+            empty.textColor = Theme.editorHint
+            listStack.addArrangedSubview(empty)
+        } else {
+            for (idx, pack) in currentConfig.dictionaries.enumerated() {
+                let row = NSView(frame: NSRect(x: 0, y: 0, width: rowW, height: 42))
+                row.wantsLayer = true
+                row.layer?.backgroundColor = Theme.editorSurface.cgColor
+                row.layer?.cornerRadius = 8
+                row.layer?.borderWidth = 1
+                row.layer?.borderColor = Theme.divider.cgColor
+                row.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    row.widthAnchor.constraint(equalToConstant: rowW),
+                    row.heightAnchor.constraint(equalToConstant: 42),
+                ])
+
+                let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(handleTogglePack(_:)))
+                check.state = pack.enabled ? .on : .off
+                check.tag = idx
+                check.frame = NSRect(x: 10, y: 11, width: 22, height: 20)
+                row.addSubview(check)
+
+                let titleLbl = NSTextField(labelWithString: "\(pack.name)  [\(pack.category)]")
+                titleLbl.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+                titleLbl.textColor = pack.enabled ? Theme.textNormal : Theme.editorHint
+                titleLbl.frame = NSRect(x: 34, y: 20, width: 410, height: 18)
+                row.addSubview(titleLbl)
+
+                let shortHash = String(pack.sha256.prefix(8))
+                let srcTag = pack.source == "managed_sync" ? "推送" : "本地"
+                let metaLbl = NSTextField(labelWithString: "\(pack.entryCount) 词 · 权重 \(String(format: "%.1f", pack.weight)) · v\(pack.version) (\(srcTag)) · sha256:\(shortHash)")
+                metaLbl.font = NSFont.systemFont(ofSize: 11)
+                metaLbl.textColor = Theme.editorHint
+                metaLbl.frame = NSRect(x: 34, y: 4, width: 410, height: 15)
+                row.addSubview(metaLbl)
+
+                let delBtn = NSButton(title: "删除", target: self, action: #selector(handleDeletePack(_:)))
+                delBtn.bezelStyle = .rounded
+                delBtn.tag = idx
+                delBtn.frame = NSRect(x: rowW - 64, y: 8, width: 54, height: 26)
+                row.addSubview(delBtn)
+
+                listStack.addArrangedSubview(row)
+            }
+        }
+
+        if let doc = listStack.superview {
+            let contentH = max(120, CGFloat(max(1, currentConfig.dictionaries.count)) * 48 + 20)
+            doc.frame = NSRect(x: 0, y: 0, width: rowW + 18, height: contentH)
+        }
+    }
+
+    @objc private func handleHotkeyChanged() {
+        let idx = hotkeyPopup.indexOfSelectedItem
+        guard idx >= 0 && idx < kToggleHotkeyOptions.count else { return }
+        let opt = kToggleHotkeyOptions[idx]
+        let (cfg, err) = bridge.setHotkey(opt.id)
+        if let cfg = cfg {
+            applyConfig(cfg)
+            onConfigUpdated(cfg)
+            statusLabel.stringValue = "已更新中/英文切换快捷键：\(opt.label)（已立即生效）"
+        } else if let err = err {
+            statusLabel.stringValue = "更新快捷键失败：\(err)"
+        }
+    }
+
+    @objc private func handleImportClicked() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要导入的词库文件（TSV / 纯汉字 TXT / Rime YAML / .ltrd）"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let customName = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let catIdx = max(0, categoryPopup.indexOfSelectedItem)
+        let cat = kDictCategories[min(catIdx, kDictCategories.count - 1)]
+        let wtIdx = max(0, weightPopup.indexOfSelectedItem)
+        let weight = kDictWeights[min(wtIdx, kDictWeights.count - 1)].value
+
+        let (cfg, err) = bridge.importDict(path: url.path, name: customName, category: cat, weight: weight)
+        if let cfg = cfg {
+            nameField.stringValue = ""
+            applyConfig(cfg)
+            onConfigUpdated(cfg)
+            if let last = cfg.dictionaries.last {
+                statusLabel.stringValue = "已导入「\(last.name)」（\(last.category)，\(last.entryCount) 词，已自动启用并热加载）"
+            }
+        } else if let err = err {
+            statusLabel.stringValue = "导入失败：\(err)"
+        }
+    }
+
+    @objc private func handleTogglePack(_ sender: NSButton) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < currentConfig.dictionaries.count else { return }
+        let pack = currentConfig.dictionaries[idx]
+        let nextEnabled = sender.state == .on
+        let (cfg, err) = bridge.toggleDict(id: pack.id, enabled: nextEnabled)
+        if let cfg = cfg {
+            applyConfig(cfg)
+            onConfigUpdated(cfg)
+            statusLabel.stringValue = "已\(nextEnabled ? "启用" : "停用")词库「\(pack.name)」（热加载生效）"
+        } else if let err = err {
+            statusLabel.stringValue = "切换失败：\(err)"
+        }
+    }
+
+    @objc private func handleDeletePack(_ sender: NSButton) {
+        let idx = sender.tag
+        guard idx >= 0 && idx < currentConfig.dictionaries.count else { return }
+        let pack = currentConfig.dictionaries[idx]
+        let alert = NSAlert()
+        alert.messageText = "删除词库「\(pack.name)」？"
+        alert.informativeText = "将从配置移除并删除本地编译词库包（\(pack.file)）。"
+        alert.addButton(withTitle: "删除")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let (cfg, err) = bridge.removeDict(id: pack.id)
+        if let cfg = cfg {
+            applyConfig(cfg)
+            onConfigUpdated(cfg)
+            statusLabel.stringValue = "已删除词库「\(pack.name)」"
+        } else if let err = err {
+            statusLabel.stringValue = "删除失败：\(err)"
+        }
+    }
+
+    @objc private func handleOpenDictsDir() {
+        guard !currentConfig.dictsDir.isEmpty else { return }
+        let url = URL(fileURLWithPath: currentConfig.dictsDir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+}
+
+final class FlippedClipView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 // MARK: - App Delegate
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -941,9 +1462,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var menuBarItem: NSStatusItem!
     private var menuToggleModeItem: NSMenuItem!
     private var menuFloatingBarItem: NSMenuItem!
+    private var settingsController: SettingsWindowController?
 
     private var floatingBarVisible = false
     private var currentState = EngineState()
+    private var currentConfig = AppConfig()
 
     init(bridge: LutraBridge, initialFloatingBarOverride: Bool?) {
         self.bridge = bridge
@@ -955,10 +1478,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.setActivationPolicy(.regular)
         floatingBarVisible = initialFloatingBarOverride
             ?? (UserDefaults.standard.object(forKey: Self.floatingBarPrefKey) as? Bool ?? false)
+        if let cfg = bridge.getConfig().0 {
+            currentConfig = cfg
+        }
         setupCandidatePopup()
         setupStatusBar()
         setupMenuBarItem()
         setupEditorWindow()
+        applyConfigToApp(currentConfig)
         editorWindow.makeKeyAndOrderFront(nil)
         editorWindow.makeFirstResponder(textView)
         NSApp.activate(ignoringOtherApps: true)
@@ -996,14 +1523,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         content.autoresizingMask = [.width, .height]
         editorWindow.contentView = content
 
-        // Hint bar at bottom
-        let hint = NSTextField(labelWithString: "↓ 展开/往下  ·  ↑ 收起/往上  ·  ← → 左右选词  ·  Tab 展开  ·  空格 / 1-5 上屏  ·  Esc 收起/取消")
+        // Hint bar + Settings shortcut button at bottom
+        let hint = NSTextField(labelWithString: "↓ 展开 · ↑ 收起 · Tab 展开 · 空格/1-5 上屏 · Esc 取消")
         hint.font = NSFont.systemFont(ofSize: 12)
         hint.textColor = Theme.editorHint
-        hint.alignment = .center
-        hint.frame = NSRect(x: 16, y: 12, width: w - 32, height: 20)
+        hint.alignment = .left
+        hint.frame = NSRect(x: 20, y: 12, width: w - 120, height: 20)
         hint.autoresizingMask = [.width, .maxYMargin]
         content.addSubview(hint)
+
+        let openSettingsBtn = NSButton(title: "设置…", target: self, action: #selector(menuOpenSettings))
+        openSettingsBtn.bezelStyle = .rounded
+        openSettingsBtn.frame = NSRect(x: w - 92, y: 9, width: 74, height: 24)
+        openSettingsBtn.autoresizingMask = [.minXMargin, .maxYMargin]
+        content.addSubview(openSettingsBtn)
 
         // Editor container
         let scrollFrame = NSRect(x: 18, y: 42, width: w - 36, height: h - 60)
@@ -1031,7 +1564,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         textView.onKey = { [weak self] event in
             self?.handleKeyEvent(event) ?? false
         }
-        textView.onShiftTap = { [weak self] in
+        textView.onToggleHotkey = { [weak self] in
             guard let self = self else { return }
             self.applyState(self.bridge.shiftTap())
         }
@@ -1082,6 +1615,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         statusView.onMinimize = { [weak self] in
             self?.setFloatingBarVisible(false)
+        }
+        statusView.onOpenSettings = { [weak self] in
+            self?.menuOpenSettings()
         }
         statusView.onQuit = {
             NSApp.terminate(nil)
@@ -1147,6 +1683,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showWindowItem.target = self
         menu.addItem(showWindowItem)
 
+        let settingsItem = NSMenuItem(
+            title: "设置（词库 / 快捷键）…",
+            action: #selector(menuOpenSettings),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(
@@ -1188,6 +1732,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func menuToggleFloatingBar() {
         setFloatingBarVisible(!floatingBarVisible)
+    }
+
+    private func applyConfigToApp(_ cfg: AppConfig) {
+        currentConfig = cfg
+        textView?.toggleHotkeyMode = cfg.toggleHotkey
+        let overlayNote = cfg.activeOverlays > 0 ? " + \(cfg.activeOverlays) 扩展词库" : ""
+        editorWindow?.title = "小水獭输入法 Lutra · macOS 预览窗（离线词库 \(cfg.totalEntries) 条\(overlayNote)）"
+    }
+
+    @objc private func menuOpenSettings() {
+        if let fresh = bridge.getConfig().0 {
+            applyConfigToApp(fresh)
+        }
+        if settingsController == nil {
+            settingsController = SettingsWindowController(bridge: bridge) { [weak self] updated in
+                self?.applyConfigToApp(updated)
+            }
+        }
+        settingsController?.show(config: currentConfig)
     }
 
     @objc private func menuShowEditorWindow() {

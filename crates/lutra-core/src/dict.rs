@@ -313,12 +313,208 @@ impl Dictionary {
         matches
     }
 
+    pub fn total_freq(&self) -> f64 {
+        self.total_freq
+    }
+
+    /// Build a reverse lookup table mapping each CJK character to its highest-frequency
+    /// single-syllable pinyin in this dictionary (used to auto-generate pinyin when
+    /// importing plain Chinese word lists such as `泰康之家`).
+    pub fn char_to_primary_pinyin(&self) -> HashMap<char, String> {
+        let mut best: HashMap<char, (f32, String)> = HashMap::new();
+        for (syl, entries) in &self.single_syllables {
+            for e in entries {
+                let mut chars = e.word.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    if !ch.is_ascii() {
+                        best.entry(ch)
+                            .and_modify(|(bf, bs)| {
+                                if e.freq > *bf {
+                                    *bf = e.freq;
+                                    *bs = syl.clone();
+                                }
+                            })
+                            .or_insert_with(|| (e.freq, syl.clone()));
+                    }
+                }
+            }
+        }
+        best.into_iter().map(|(c, (_, py))| (c, py)).collect()
+    }
+
+    /// Universal dictionary importer supporting:
+    /// - Compiled binary `.ltrd` packs
+    /// - Rime `.dict.yaml` / `.yaml`
+    /// - TSV files (`pinyin<TAB>word[<TAB>freq]` OR `word<TAB>pinyin[<TAB>freq]` OR `word[<TAB>freq]`)
+    /// - Plain text word lists (one Chinese phrase per line; pinyin auto-derived from `base_dict`)
+    pub fn import_from_file(
+        path: &Path,
+        base_dict: &Dictionary,
+        default_freq: f32,
+    ) -> Result<Self, DictError> {
+        let char_map = base_dict.char_to_primary_pinyin();
+        Self::import_from_file_with_char_map(path, &char_map, default_freq)
+    }
+
+    /// Same as `import_from_file`, reusing a precomputed single-char pinyin table
+    /// (ideal for background settings threads without locking `LutraEngine`).
+    pub fn import_from_file_with_char_map(
+        path: &Path,
+        char_map: &HashMap<char, String>,
+        default_freq: f32,
+    ) -> Result<Self, DictError> {
+        let bytes = fs::read(path)?;
+        if bytes.len() >= 8 && &bytes[0..4] == BINARY_MAGIC {
+            return Self::from_binary_bytes(&bytes);
+        }
+
+        let raw_text = String::from_utf8(bytes)
+            .map_err(|_| DictError::InvalidFormat("file must be valid UTF-8 text or .ltrd"))?;
+        let text = raw_text.strip_prefix('\u{FEFF}').unwrap_or(&raw_text);
+
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        let mut dict = Self::default();
+        if file_name.ends_with(".yaml") || file_name.ends_with(".yml") || text.contains("\n...") {
+            dict.load_rime_yaml_str(text, 1.0, 0.0);
+        } else {
+            dict.load_flexible_text_str(text, char_map, default_freq);
+        }
+        dict.finalize();
+        Ok(dict)
+    }
+
+    /// Parse flexible TSV / plain text word lists (supports `pinyin\tword[\tfreq]`,
+    /// `word\tpinyin[\tfreq]`, `word\tfreq`, or plain `word` per line with auto-pinyin).
+    pub fn load_flexible_text_str(
+        &mut self,
+        content: &str,
+        char_pinyin: &HashMap<char, String>,
+        default_freq: f32,
+    ) -> usize {
+        let mut loaded = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+
+            let cols: Vec<&str> = if trimmed.contains('\t') {
+                trimmed.split('\t').map(str::trim).collect()
+            } else {
+                // Support space-separated `word pinyin [freq]` or single `word`.
+                let mut parts = trimmed.splitn(2, char::is_whitespace);
+                let first = parts.next().unwrap_or("").trim();
+                match parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(rest) => vec![first, rest],
+                    None => vec![first],
+                }
+            };
+
+            if cols.is_empty() || cols[0].is_empty() {
+                continue;
+            }
+
+            let (pinyin_opt, word_opt, freq) = match cols.len() {
+                1 => {
+                    // Plain word per line: derive pinyin from base char map.
+                    let word = cols[0];
+                    (derive_pinyin_for_word(word, char_pinyin), Some(word), default_freq)
+                }
+                2 => {
+                    let c0 = cols[0];
+                    let c1 = cols[1];
+                    if is_ascii_pinyin_field(c0) && !is_ascii_pinyin_field(c1) {
+                        // `pinyin<TAB>word`
+                        (Some(c0.to_string()), Some(c1), default_freq)
+                    } else if !is_ascii_pinyin_field(c0) && is_ascii_pinyin_field(c1) {
+                        // `word<TAB>pinyin`
+                        (Some(c1.to_string()), Some(c0), default_freq)
+                    } else if !is_ascii_pinyin_field(c0) {
+                        // `word<TAB>freq` (plain word with weight)
+                        let f = c1.trim_end_matches('%').parse::<f32>().unwrap_or(default_freq);
+                        (derive_pinyin_for_word(c0, char_pinyin), Some(c0), f)
+                    } else {
+                        (None, None, default_freq)
+                    }
+                }
+                _ => {
+                    let c0 = cols[0];
+                    let c1 = cols[1];
+                    let f = cols[2]
+                        .trim_end_matches('%')
+                        .parse::<f32>()
+                        .unwrap_or(default_freq);
+                    if is_ascii_pinyin_field(c0) && !is_ascii_pinyin_field(c1) {
+                        (Some(c0.to_string()), Some(c1), f)
+                    } else if !is_ascii_pinyin_field(c0) && is_ascii_pinyin_field(c1) {
+                        (Some(c1.to_string()), Some(c0), f)
+                    } else {
+                        (None, None, f)
+                    }
+                }
+            };
+
+            if let (Some(py), Some(word)) = (pinyin_opt, word_opt) {
+                let normalized = if py.contains(' ') {
+                    py
+                } else {
+                    // If user wrote concatenated pinyin like `taikang` in TSV, segment it into syllables.
+                    let segs = crate::pinyin::segment_pinyin(&py, 1);
+                    if let Some(first) = segs.first() {
+                        first
+                            .iter()
+                            .map(|t| t.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    } else {
+                        py
+                    }
+                };
+                if self.insert_raw(&normalized, word, freq) {
+                    loaded += 1;
+                }
+            }
+        }
+        loaded
+    }
+
     pub fn entry_count(&self) -> usize {
         self.exact.values().map(Vec::len).sum()
     }
 
     pub fn unique_key_count(&self) -> usize {
         self.exact.len()
+    }
+}
+
+fn is_ascii_pinyin_field(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b' ' || b == b'\'')
+        && s.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn derive_pinyin_for_word(word: &str, char_pinyin: &HashMap<char, String>) -> Option<String> {
+    let mut syllables = Vec::new();
+    for ch in word.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if let Some(syl) = char_pinyin.get(&ch) {
+            syllables.push(syl.as_str());
+        } else {
+            return None;
+        }
+    }
+    if syllables.is_empty() {
+        None
+    } else {
+        Some(syllables.join(" "))
     }
 }
 

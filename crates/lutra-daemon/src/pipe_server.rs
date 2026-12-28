@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use lutra_core::LutraEngine;
+use lutra_core::{LutraConfig, LutraEngine, ToggleHotkey};
 use lutra_protocol::{read_frame, write_frame, Request, Response, PIPE_NAME};
 use windows::core::{PCWSTR, PSTR};
 use windows::Win32::Foundation::{
@@ -24,11 +24,13 @@ use windows::Win32::System::Pipes::{
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
-use crate::candidate_window::CandidateWindowHandle;
+use crate::candidate_window::{load_floating_bar_pref, CandidateWindowHandle, UiAction};
+use crate::settings_window::open_settings_window;
 
 /// Shared daemon state protected by a mutex (single-instance engine + session table).
 struct DaemonState {
     engine: LutraEngine,
+    toggle_hotkey: ToggleHotkey,
     active_session: Option<u64>,
     sensitive_sessions: HashMap<u64, bool>,
 }
@@ -36,15 +38,27 @@ struct DaemonState {
 impl DaemonState {
     fn new() -> Self {
         let engine = load_daemon_engine();
+        let cfg = LutraConfig::load_or_default(&LutraConfig::default_config_path());
         tracing::info!(
-            "Engine ready with {} dictionary entries",
-            engine.dict_entry_count()
+            "Engine ready with {} dictionary entries (hotkey={})",
+            engine.dict_entry_count(),
+            cfg.toggle_hotkey.as_id()
         );
         Self {
             engine,
+            toggle_hotkey: cfg.toggle_hotkey,
             active_session: None,
             sensitive_sessions: HashMap::new(),
         }
+    }
+
+    fn reload_config(&mut self) {
+        let cfg = LutraConfig::load_or_default(&LutraConfig::default_config_path());
+        let dicts_dir = LutraConfig::default_dicts_dir();
+        for warn in self.engine.reload_overlays(&cfg, &dicts_dir) {
+            tracing::warn!("{warn}");
+        }
+        self.toggle_hotkey = cfg.toggle_hotkey;
     }
 }
 
@@ -73,6 +87,11 @@ pub fn load_daemon_engine() -> LutraEngine {
                 tracing::warn!("Could not load user dictionary {}: {err}", ud_path.display());
             }
         }
+    }
+    let cfg = LutraConfig::load_or_default(&LutraConfig::default_config_path());
+    let dicts_dir = LutraConfig::default_dicts_dir();
+    for warn in engine.reload_overlays(&cfg, &dicts_dir) {
+        tracing::warn!("{warn}");
     }
     engine
 }
@@ -153,6 +172,57 @@ impl Write for PipeHandle {
 /// Start the blocking Named Pipe accept loop.
 pub fn run_server(ui: CandidateWindowHandle) -> std::io::Result<()> {
     let state = Arc::new(Mutex::new(DaemonState::new()));
+    let (base_entries, char_pinyin) = {
+        let guard = state.lock().unwrap();
+        (
+            guard.engine.base_dict_entry_count(),
+            Arc::new(guard.engine.dictionary().char_to_primary_pinyin()),
+        )
+    };
+
+    // Enable taskbar tray icon so TSF mode users can also open Settings & toggle dictionaries.
+    let state_for_ui = Arc::clone(&state);
+    let ui_for_actions = ui.clone();
+    let on_action = Arc::new(move |action: UiAction| match action {
+        UiAction::ToggleMode => {
+            if let Ok(mut g) = state_for_ui.lock() {
+                let next = !g.engine.is_chinese_mode();
+                g.engine.set_chinese_mode(next);
+                ui_for_actions.set_chinese_mode(next);
+                if !next {
+                    ui_for_actions.hide();
+                }
+            }
+        }
+        UiAction::OpenSettings => {
+            let st_reload = Arc::clone(&state_for_ui);
+            open_settings_window(
+                base_entries,
+                Arc::clone(&char_pinyin),
+                Arc::new(move || {
+                    if let Ok(mut g) = st_reload.lock() {
+                        g.reload_config();
+                    }
+                }),
+            );
+        }
+        UiAction::ConfigUpdated => {
+            if let Ok(mut g) = state_for_ui.lock() {
+                g.reload_config();
+            }
+        }
+        UiAction::Quit => {
+            if let Ok(mut g) = state_for_ui.lock() {
+                g.engine.flush_user_dict();
+            }
+            ui_for_actions.shutdown();
+            std::process::exit(0);
+        }
+        _ => {}
+    });
+    ui.set_chinese_mode(true);
+    ui.enable_status_bar(on_action, load_floating_bar_pref());
+
     let pipe_wide: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
 
     // SDDL granting full access to Authenticated Users (AU) and ALL APPLICATION PACKAGES (AC),
@@ -267,6 +337,14 @@ fn dispatch_request(
             modifiers,
             ..
         } => {
+            if guard.toggle_hotkey == ToggleHotkey::CtrlSpace
+                && vk_code == lutra_core::engine::vk::SPACE
+                && modifiers.ctrl
+                && !modifiers.alt
+                && !modifiers.shift
+            {
+                return Response::WillHandle(true);
+            }
             let will_handle = guard.engine.test_key(vk_code, ascii_char, modifiers);
             Response::WillHandle(will_handle)
         }
@@ -286,6 +364,23 @@ fn dispatch_request(
                     .copied()
                     .unwrap_or(false);
                 guard.engine.set_sensitive_mode(sensitive);
+            }
+
+            if guard.toggle_hotkey == ToggleHotkey::CtrlSpace
+                && vk_code == lutra_core::engine::vk::SPACE
+                && modifiers.ctrl
+                && !modifiers.alt
+                && !modifiers.shift
+            {
+                let out = guard.engine.handle_shift_tap();
+                ui.set_chinese_mode(guard.engine.is_chinese_mode());
+                ui.update_candidates(out.candidate_state.clone());
+                return Response::KeyOutcome {
+                    handled: out.handled,
+                    commit: out.commit,
+                    preedit: out.preedit,
+                    candidate_state: out.candidate_state,
+                };
             }
 
             let out = guard.engine.process_key(vk_code, ascii_char, modifiers);

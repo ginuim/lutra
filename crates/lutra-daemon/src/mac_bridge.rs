@@ -6,7 +6,7 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-use lutra_core::LutraEngine;
+use lutra_core::{LutraConfig, LutraEngine, ToggleHotkey};
 use lutra_protocol::{CandidateState, Modifiers};
 
 use crate::ui_render::Canvas;
@@ -18,7 +18,15 @@ pub fn run_stdio_bridge() -> io::Result<()> {
         .find(|w| w[0] == "--dict")
         .map(|w| PathBuf::from(&w[1]));
 
+    let config_path = LutraConfig::default_config_path();
+    let dicts_dir = LutraConfig::default_dicts_dir();
+    let mut config = LutraConfig::load_or_default(&config_path);
+
     let mut engine = load_engine(explicit_dict.as_deref());
+    for warn in engine.reload_overlays(&config, &dicts_dir) {
+        eprintln!("[Lutra] {warn}");
+    }
+
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
@@ -32,9 +40,115 @@ pub fn run_stdio_bridge() -> io::Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = trimmed.split(' ').collect();
-        match parts[0] {
+        let cmd = trimmed
+            .split(|c| c == ' ' || c == '\t')
+            .next()
+            .unwrap_or("");
+        match cmd {
             "QUIT" => break,
+            "GET_CONFIG" => {
+                write_config(&mut out, &engine, &config, &dicts_dir)?;
+            }
+            "SET_HOTKEY" => {
+                let parts: Vec<&str> = trimmed.split('\t').collect();
+                let hk_id = parts
+                    .get(1)
+                    .copied()
+                    .or_else(|| trimmed.split_whitespace().nth(1))
+                    .unwrap_or("");
+                if let Some(hk) = ToggleHotkey::from_id(hk_id) {
+                    config.toggle_hotkey = hk;
+                    match config.save_to_file(&config_path) {
+                        Ok(()) => write_config(&mut out, &engine, &config, &dicts_dir)?,
+                        Err(err) => {
+                            writeln!(out, "ERR\t{}", escape_field(&err.to_string()))?;
+                            out.flush()?;
+                        }
+                    }
+                } else {
+                    writeln!(out, "ERR\tinvalid_hotkey")?;
+                    out.flush()?;
+                }
+            }
+            "IMPORT_DICT" => {
+                // IMPORT_DICT\t<escaped_path>\t<escaped_name>\t<escaped_category>\t<weight>
+                let parts: Vec<&str> = trimmed.split('\t').collect();
+                let raw_path = parts.get(1).map(|s| unescape_field(s)).unwrap_or_default();
+                let raw_name = parts.get(2).map(|s| unescape_field(s)).unwrap_or_default();
+                let raw_cat = parts.get(3).map(|s| unescape_field(s)).unwrap_or_default();
+                let weight: f32 = parts
+                    .get(4)
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(2.5);
+                let src_path = PathBuf::from(&raw_path);
+                let name_opt = if raw_name.trim().is_empty() {
+                    None
+                } else {
+                    Some(raw_name.as_str())
+                };
+                let cat_opt = if raw_cat.trim().is_empty() {
+                    None
+                } else {
+                    Some(raw_cat.as_str())
+                };
+                match config.import_dict_pack(
+                    &src_path,
+                    &dicts_dir,
+                    engine.dictionary(),
+                    name_opt,
+                    cat_opt,
+                    weight,
+                ) {
+                    Ok(_meta) => {
+                        if let Err(err) = config.save_to_file(&config_path) {
+                            writeln!(out, "ERR\t{}", escape_field(&err.to_string()))?;
+                            out.flush()?;
+                        } else {
+                            let _ = engine.reload_overlays(&config, &dicts_dir);
+                            write_config(&mut out, &engine, &config, &dicts_dir)?;
+                        }
+                    }
+                    Err(err) => {
+                        writeln!(out, "ERR\t{}", escape_field(&err.to_string()))?;
+                        out.flush()?;
+                    }
+                }
+            }
+            "TOGGLE_DICT" => {
+                // TOGGLE_DICT\t<id>\t<0|1>
+                let parts: Vec<&str> = trimmed.split('\t').collect();
+                let id = parts.get(1).map(|s| unescape_field(s)).unwrap_or_default();
+                let enabled = parts.get(2).map(|s| *s == "1" || *s == "true").unwrap_or(true);
+                if config.set_dict_enabled(&id, enabled) {
+                    if let Err(err) = config.save_to_file(&config_path) {
+                        writeln!(out, "ERR\t{}", escape_field(&err.to_string()))?;
+                        out.flush()?;
+                    } else {
+                        let _ = engine.reload_overlays(&config, &dicts_dir);
+                        write_config(&mut out, &engine, &config, &dicts_dir)?;
+                    }
+                } else {
+                    writeln!(out, "ERR\tdict_not_found")?;
+                    out.flush()?;
+                }
+            }
+            "REMOVE_DICT" => {
+                // REMOVE_DICT\t<id>
+                let parts: Vec<&str> = trimmed.split('\t').collect();
+                let id = parts.get(1).map(|s| unescape_field(s)).unwrap_or_default();
+                if config.remove_dict_pack(&id, &dicts_dir) {
+                    if let Err(err) = config.save_to_file(&config_path) {
+                        writeln!(out, "ERR\t{}", escape_field(&err.to_string()))?;
+                        out.flush()?;
+                    } else {
+                        let _ = engine.reload_overlays(&config, &dicts_dir);
+                        write_config(&mut out, &engine, &config, &dicts_dir)?;
+                    }
+                } else {
+                    writeln!(out, "ERR\tdict_not_found")?;
+                    out.flush()?;
+                }
+            }
             "OTTER_RGBA" => {
                 // Output 64x64 straight-ish premultiplied BGRA bytes as hex for exact mascot parity.
                 let size = 64i32;
@@ -59,6 +173,7 @@ pub fn run_stdio_bridge() -> io::Result<()> {
             }
             "KEY" => {
                 // KEY <vk_code> <ascii_u8_or_0> <shift> <ctrl> <alt>
+                let parts: Vec<&str> = trimmed.split(' ').collect();
                 let vk: u16 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
                 let ascii_u8: u8 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
                 let shift = parts.get(3).map(|s| *s == "1").unwrap_or(false);
@@ -135,6 +250,7 @@ pub fn run_stdio_bridge() -> io::Result<()> {
                 )?;
             }
             "SELECT" => {
+                let parts: Vec<&str> = trimmed.split(' ').collect();
                 let idx: usize = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
                 let outcome = engine.select_in_page_outcome(idx);
                 write_state(
@@ -200,6 +316,48 @@ fn write_state(
     }
     writeln!(out)?;
     out.flush()
+}
+
+fn write_config(
+    out: &mut impl Write,
+    engine: &LutraEngine,
+    config: &LutraConfig,
+    dicts_dir: &std::path::Path,
+) -> io::Result<()> {
+    let _ = std::fs::create_dir_all(dicts_dir);
+    let json = config.to_json_compact();
+    writeln!(
+        out,
+        "CONFIG\t{}\t{}\t{}\t{}\t{}",
+        engine.base_dict_entry_count(),
+        engine.active_overlay_count(),
+        engine.dict_entry_count(),
+        escape_field(&dicts_dir.to_string_lossy()),
+        escape_field(&json),
+    )?;
+    out.flush()
+}
+
+fn unescape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut esc = false;
+    for ch in s.chars() {
+        if esc {
+            match ch {
+                't' => out.push('\t'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                '\\' => out.push('\\'),
+                other => out.push(other),
+            }
+            esc = false;
+        } else if ch == '\\' {
+            esc = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn escape_field(s: &str) -> String {

@@ -66,6 +66,7 @@ const WM_LUTRA_SHUTDOWN: u32 = WM_APP + 4;
 const TRAY_ICON_UID: u32 = 1;
 const MENU_ID_TOGGLE_MODE: u32 = 1001;
 const MENU_ID_TOGGLE_BAR: u32 = 1002;
+const MENU_ID_SETTINGS: u32 = 1004;
 const MENU_ID_QUIT: u32 = 1003;
 
 // Logical (96-DPI) metrics for the rounded candidate popup.
@@ -99,6 +100,8 @@ const BAR_CLOSE_CENTER_X: f32 = 173.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiAction {
     ToggleMode,
+    OpenSettings,
+    ConfigUpdated,
     Quit,
     ToggleExpand,
     PrevPage,
@@ -1833,6 +1836,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         "切换为中文 (中)\0".encode_utf16().collect()
     };
     let bar_label: Vec<u16> = "显示悬浮状态条\0".encode_utf16().collect();
+    let settings_label: Vec<u16> = "设置（词库 / 快捷键）…\0".encode_utf16().collect();
     let quit_label: Vec<u16> = "退出小水獭\0".encode_utf16().collect();
 
     let _ = AppendMenuW(
@@ -1846,6 +1850,12 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         MF_STRING | if show_bar { MF_CHECKED } else { MF_UNCHECKED },
         MENU_ID_TOGGLE_BAR as usize,
         PCWSTR(bar_label.as_ptr()),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        MENU_ID_SETTINGS as usize,
+        PCWSTR(settings_label.as_ptr()),
     );
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(
@@ -1874,6 +1884,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
     match cmd {
         MENU_ID_TOGGLE_MODE => emit_action(UiAction::ToggleMode),
         MENU_ID_TOGGLE_BAR => toggle_floating_bar_visible(hwnd),
+        MENU_ID_SETTINGS => emit_action(UiAction::OpenSettings),
         MENU_ID_QUIT => emit_action(UiAction::Quit),
         _ => {}
     }

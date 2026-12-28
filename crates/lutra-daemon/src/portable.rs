@@ -14,10 +14,10 @@
 //! - Click `‹`/`›` (or press `-`/`=`) to paginate
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use lutra_core::LutraEngine;
+use lutra_core::{LutraConfig, LutraEngine, ToggleHotkey};
 use lutra_protocol::{CaretRect, Modifiers};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -30,8 +30,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, SendInput, ToUnicode, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LSHIFT, VK_LWIN,
-    VK_MENU, VK_NUMLOCK, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LCONTROL,
+    VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RCONTROL, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
@@ -40,8 +40,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::candidate_window::{load_floating_bar_pref, CandidateWindowHandle, UiAction};
+use crate::candidate_window::{
+    load_floating_bar_pref, CandidateWindowHandle, UiAction, UiActionCallback,
+};
 use crate::pipe_server::load_daemon_engine;
+use crate::settings_window::open_settings_window;
 
 /// Signature tag placed in `dwExtraInfo` on every `SendInput` call so our own
 /// injected Unicode characters are never re-intercepted by the hook.
@@ -52,8 +55,11 @@ const WM_PORTABLE_ACTION: u32 = WM_APP + 10;
 struct PortableState {
     engine: LutraEngine,
     ui: CandidateWindowHandle,
-    shift_toggle_enabled: bool,
-    shift_solo_pending: bool,
+    char_pinyin: Arc<HashMap<char, String>>,
+    on_action: UiActionCallback,
+    toggle_hotkey: ToggleHotkey,
+    no_shift_cli_override: bool,
+    solo_mod_pending: Option<u16>,
     last_foreground: isize,
 }
 
@@ -63,7 +69,7 @@ thread_local! {
 }
 
 pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
-    let shift_toggle_enabled = !std::env::args().any(|a| a == "--no-shift-toggle");
+    let no_shift_cli_override = std::env::args().any(|a| a == "--no-shift-toggle");
     let show_floating_bar = if std::env::args().any(|a| a == "--float-bar") {
         true
     } else if std::env::args().any(|a| a == "--tray" || a == "--minimized") {
@@ -71,22 +77,27 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
     } else {
         load_floating_bar_pref()
     };
+    let config_path = LutraConfig::default_config_path();
+    let cfg = LutraConfig::load_or_default(&config_path);
+    let toggle_hotkey = if no_shift_cli_override {
+        ToggleHotkey::Disabled
+    } else {
+        cfg.toggle_hotkey
+    };
     let engine = load_daemon_engine();
+    let char_pinyin = Arc::new(engine.dictionary().char_to_primary_pinyin());
 
     println!("============================================================");
     println!("  小水獭输入法 (Lutra) — 免管理员绿色体验模式 (--portable)");
     println!(
-        "  已加载离线词库: {} 条  |  已学习用户词: {} 条",
+        "  已加载离线词库: {} 条（含 {} 个扩展词库）  |  已学习用户词: {} 条",
         engine.dict_entry_count(),
+        engine.active_overlay_count(),
         engine.user_dict_entry_count()
     );
-    println!("  任务栏托盘: 左键切换中/英 · 双击或右键可显示/收起悬浮状态条");
+    println!("  任务栏托盘: 左键切换中/英 · 右键可打开「设置（词库/快捷键）」或显示悬浮条");
     println!("  展开选词: 点击候选栏上的 [▾/▴] 或按 ↓/Tab；支持直接鼠标点击或按当前行 1-5 选词");
-    if shift_toggle_enabled {
-        println!("  轻按 Shift: 输入中直接上屏原字母并切英文；空闲时切换中/英 (--no-shift-toggle 可关闭)");
-    } else {
-        println!("  已通过 --no-shift-toggle 禁用 Shift 切换");
-    }
+    println!("  中/英切换快捷键: {}", toggle_hotkey.display_label());
     println!("  在托盘右键「退出小水獭」或关闭本控制台窗口即可干净退出。");
     println!("============================================================");
 
@@ -94,7 +105,7 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
     let action_queue: Arc<Mutex<VecDeque<UiAction>>> = Arc::new(Mutex::new(VecDeque::new()));
     let q_tx = Arc::clone(&action_queue);
 
-    let on_action = Arc::new(move |action: UiAction| {
+    let on_action: UiActionCallback = Arc::new(move |action: UiAction| {
         if let UiAction::Quit = action {
             unsafe {
                 let _ = PostThreadMessageW(hook_thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
@@ -110,14 +121,17 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
     });
 
     ui.set_chinese_mode(true);
-    ui.enable_status_bar(on_action, show_floating_bar);
+    ui.enable_status_bar(Arc::clone(&on_action), show_floating_bar);
 
     PORTABLE_STATE.with(|cell| {
         *cell.borrow_mut() = Some(PortableState {
             engine,
             ui,
-            shift_toggle_enabled,
-            shift_solo_pending: false,
+            char_pinyin,
+            on_action,
+            toggle_hotkey,
+            no_shift_cli_override,
+            solo_mod_pending: None,
             last_foreground: 0,
         });
     });
@@ -204,6 +218,34 @@ fn handle_ui_action(action: UiAction) {
                     }
                 }
             }
+            UiAction::OpenSettings => {
+                let base_entries = st.engine.base_dict_entry_count();
+                let char_map = Arc::clone(&st.char_pinyin);
+                let action_cb = Arc::clone(&st.on_action);
+                open_settings_window(
+                    base_entries,
+                    char_map,
+                    Arc::new(move || action_cb(UiAction::ConfigUpdated)),
+                );
+            }
+            UiAction::ConfigUpdated => {
+                let cfg = LutraConfig::load_or_default(&LutraConfig::default_config_path());
+                let dicts_dir = LutraConfig::default_dicts_dir();
+                let warns = st.engine.reload_overlays(&cfg, &dicts_dir);
+                for w in warns {
+                    eprintln!("[Lutra] {w}");
+                }
+                if !st.no_shift_cli_override {
+                    st.toggle_hotkey = cfg.toggle_hotkey;
+                }
+                st.solo_mod_pending = None;
+                println!(
+                    "[Lutra] 配置已热加载: 快捷键={} | 扩展词库={} 个 (总词条 {})",
+                    st.toggle_hotkey.display_label(),
+                    st.engine.active_overlay_count(),
+                    st.engine.dict_entry_count()
+                );
+            }
             UiAction::Quit => {}
         }
     });
@@ -223,7 +265,6 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 
     let msg = wparam.0 as u32;
     let vk = kb.vkCode as u16;
-    let is_shift = vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0;
 
     let swallow = PORTABLE_STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
@@ -243,42 +284,37 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             st.engine.clear_context();
         }
 
-        // Handle solo-Shift tap:
+        // Handle configurable solo modifier tap (Shift / LeftShift / RightShift / Ctrl / LeftCtrl / RightCtrl):
         // - While composing: commit raw ASCII input verbatim and switch to English mode.
         // - While idle: toggle Chinese (`中`) <-> English (`En`).
-        if is_shift {
-            if st.shift_toggle_enabled {
-                let mods = current_modifiers();
-                let other_mod = mods.ctrl || mods.alt || is_win_down();
-                match msg {
-                    WM_KEYDOWN | WM_SYSKEYDOWN => {
-                        if !other_mod {
-                            st.shift_solo_pending = true;
-                        } else {
-                            st.shift_solo_pending = false;
-                        }
+        if matches_solo_modifier(st.toggle_hotkey, vk) {
+            let mods = current_modifiers();
+            let other_mod = has_other_modifier_for_solo(st.toggle_hotkey, mods);
+            match msg {
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    if !other_mod
+                        && (st.solo_mod_pending.is_none() || st.solo_mod_pending == Some(vk))
+                    {
+                        st.solo_mod_pending = Some(vk);
+                    } else {
+                        st.solo_mod_pending = None;
                     }
-                    WM_KEYUP | WM_SYSKEYUP => {
-                        if st.shift_solo_pending && !other_mod {
-                            st.shift_solo_pending = false;
-                            let out = st.engine.handle_shift_tap();
-                            st.ui.set_chinese_mode(st.engine.is_chinese_mode());
-                            st.ui.update_candidates(out.candidate_state);
-                            if let Some(commit) = out.commit {
-                                send_unicode_text(&commit);
-                            }
-                        } else {
-                            st.shift_solo_pending = false;
-                        }
-                    }
-                    _ => {}
                 }
+                WM_KEYUP | WM_SYSKEYUP => {
+                    if st.solo_mod_pending == Some(vk) && !other_mod {
+                        st.solo_mod_pending = None;
+                        trigger_mode_toggle(st);
+                    } else {
+                        st.solo_mod_pending = None;
+                    }
+                }
+                _ => {}
             }
             return false;
         }
 
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            st.shift_solo_pending = false;
+            st.solo_mod_pending = None;
         }
 
         if msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN {
@@ -286,6 +322,19 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         }
 
         let modifiers = current_modifiers();
+
+        // Handle chorded Ctrl+Space toggle (swallowed cleanly on KEYDOWN so underlying IME never sees it).
+        if st.toggle_hotkey == ToggleHotkey::CtrlSpace
+            && vk == VK_SPACE.0
+            && modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.shift
+            && !is_win_down()
+        {
+            trigger_mode_toggle(st);
+            return true;
+        }
+
         if modifiers.ctrl || modifiers.alt || is_win_down() {
             return false;
         }
@@ -341,6 +390,39 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         LRESULT(1)
     } else {
         CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+unsafe fn trigger_mode_toggle(st: &mut PortableState) {
+    let out = st.engine.handle_shift_tap();
+    st.ui.set_chinese_mode(st.engine.is_chinese_mode());
+    st.ui.update_candidates(out.candidate_state);
+    if let Some(commit) = out.commit {
+        send_unicode_text(&commit);
+    }
+}
+
+fn matches_solo_modifier(hotkey: ToggleHotkey, vk: u16) -> bool {
+    match hotkey {
+        ToggleHotkey::Shift => vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0,
+        ToggleHotkey::LeftShift => vk == VK_LSHIFT.0,
+        ToggleHotkey::RightShift => vk == VK_RSHIFT.0,
+        ToggleHotkey::Ctrl => vk == VK_CONTROL.0 || vk == VK_LCONTROL.0 || vk == VK_RCONTROL.0,
+        ToggleHotkey::LeftCtrl => vk == VK_LCONTROL.0,
+        ToggleHotkey::RightCtrl => vk == VK_RCONTROL.0,
+        ToggleHotkey::CtrlSpace | ToggleHotkey::Disabled => false,
+    }
+}
+
+unsafe fn has_other_modifier_for_solo(hotkey: ToggleHotkey, mods: Modifiers) -> bool {
+    match hotkey {
+        ToggleHotkey::Shift | ToggleHotkey::LeftShift | ToggleHotkey::RightShift => {
+            mods.ctrl || mods.alt || is_win_down()
+        }
+        ToggleHotkey::Ctrl | ToggleHotkey::LeftCtrl | ToggleHotkey::RightCtrl => {
+            mods.shift || mods.alt || is_win_down()
+        }
+        ToggleHotkey::CtrlSpace | ToggleHotkey::Disabled => true,
     }
 }
 

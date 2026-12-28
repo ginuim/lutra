@@ -8,6 +8,8 @@ mod candidate_window;
 mod pipe_server;
 #[cfg(windows)]
 mod portable;
+#[cfg(windows)]
+mod settings_window;
 #[cfg(target_os = "macos")]
 mod mac_bridge;
 #[cfg_attr(not(windows), allow(dead_code))]
