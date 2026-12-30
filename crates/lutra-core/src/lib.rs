@@ -8,7 +8,8 @@ pub mod pinyin;
 pub mod user_dict;
 
 pub use config::{
-    sha256_hex, ConfigError, DictPackMeta, DictPackSource, InputScheme, LutraConfig, ToggleHotkey,
+    export_dict_templates, sha256_hex, ConfigError, DictPackMeta, DictPackSource, InputScheme,
+    LutraConfig, ToggleHotkey, DICT_TEMPLATE_FILES,
 };
 pub use dict::Dictionary;
 pub use engine::{KeyOutcome, LoadedOverlay, LutraEngine};

@@ -6,7 +6,7 @@
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
-use lutra_core::{LutraConfig, LutraEngine, ToggleHotkey};
+use lutra_core::{export_dict_templates, LutraConfig, LutraEngine, ToggleHotkey};
 use lutra_protocol::{CandidateState, Modifiers};
 
 use crate::ui_render::Canvas;
@@ -147,6 +147,19 @@ pub fn run_stdio_bridge() -> io::Result<()> {
                 } else {
                     writeln!(out, "ERR\tdict_not_found")?;
                     out.flush()?;
+                }
+            }
+            "EXPORT_TEMPLATES" => {
+                let tpl_dir = dicts_dir.join("templates");
+                match export_dict_templates(&tpl_dir) {
+                    Ok(dir) => {
+                        writeln!(out, "EXPORTED\t{}", escape_field(&dir.to_string_lossy()))?;
+                        out.flush()?;
+                    }
+                    Err(err) => {
+                        writeln!(out, "ERR\t{}", escape_field(&err.to_string()))?;
+                        out.flush()?;
+                    }
                 }
             }
             "OTTER_RGBA" => {

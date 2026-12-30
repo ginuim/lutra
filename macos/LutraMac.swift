@@ -178,6 +178,18 @@ final class LutraBridge {
         queryConfig("REMOVE_DICT\t\(escape(id))\n")
     }
 
+    func exportTemplates() -> (String?, String?) {
+        sendRaw("EXPORT_TEMPLATES\n")
+        guard let line = readLine() else { return (nil, "引擎未响应") }
+        if line.hasPrefix("EXPORTED\t") {
+            return (unescape(String(line.dropFirst(9))), nil)
+        }
+        if line.hasPrefix("ERR\t") {
+            return (nil, unescape(String(line.dropFirst(4))))
+        }
+        return (nil, "导出失败")
+    }
+
     private func queryConfig(_ cmd: String) -> (AppConfig?, String?) {
         sendRaw(cmd)
         guard let line = readLine() else { return (nil, "引擎未响应") }
@@ -1235,15 +1247,20 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let importBtn = NSButton(title: "导入词库…", target: self, action: #selector(handleImportClicked))
         importBtn.bezelStyle = .rounded
         importBtn.contentTintColor = Theme.accentTop
-        importBtn.frame = NSRect(x: 16, y: 12, width: 116, height: 28)
+        importBtn.frame = NSRect(x: 16, y: 12, width: 104, height: 28)
         card3.addSubview(importBtn)
 
-        let openDirBtn = NSButton(title: "在访达中打开词库目录", target: self, action: #selector(handleOpenDictsDir))
+        let exportTplBtn = NSButton(title: "导出模板…", target: self, action: #selector(handleExportTemplates))
+        exportTplBtn.bezelStyle = .rounded
+        exportTplBtn.frame = NSRect(x: 128, y: 12, width: 104, height: 28)
+        card3.addSubview(exportTplBtn)
+
+        let openDirBtn = NSButton(title: "打开词库目录", target: self, action: #selector(handleOpenDictsDir))
         openDirBtn.bezelStyle = .rounded
-        openDirBtn.frame = NSRect(x: 142, y: 12, width: 172, height: 28)
+        openDirBtn.frame = NSRect(x: 240, y: 12, width: 112, height: 28)
         card3.addSubview(openDirBtn)
 
-        let fmtHint = makeHint("支持 TSV / 纯汉字 .txt / Rime .dict.yaml / .ltrd", frame: NSRect(x: 324, y: 16, width: cardW - 340, height: 18))
+        let fmtHint = makeHint("支持 TSV / .txt / Rime .dict.yaml / .ltrd", frame: NSRect(x: 362, y: 16, width: cardW - 376, height: 18))
         card3.addSubview(fmtHint)
 
         // Bottom status bar
@@ -1431,6 +1448,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             statusLabel.stringValue = "已删除词库「\(pack.name)」"
         } else if let err = err {
             statusLabel.stringValue = "删除失败：\(err)"
+        }
+    }
+
+    @objc private func handleExportTemplates() {
+        let (path, err) = bridge.exportTemplates()
+        if let path = path {
+            let url = URL(fileURLWithPath: path, isDirectory: true)
+            NSWorkspace.shared.open(url)
+            statusLabel.stringValue = "已导出 3 种词库模板 + 使用说明至：\(path)"
+        } else if let err = err {
+            statusLabel.stringValue = "导出模板失败：\(err)"
         }
     }
 

@@ -28,6 +28,7 @@ use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Input::Ime::{ImmGetDefaultIMEWnd, IMC_SETOPENSTATUS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, SendInput, ToUnicode, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LCONTROL,
@@ -35,9 +36,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
-    GetMessageW, GetWindowRect, GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, GUITHREADINFO, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsWindowUnicode, PostMessageW,
+    PostThreadMessageW, SendMessageTimeoutW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, GUITHREADINFO, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+    SMTO_ABORTIFHUNG, WH_KEYBOARD_LL, WM_APP, WM_CHAR, WM_IME_CONTROL, WM_KEYDOWN, WM_KEYUP,
+    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::candidate_window::{
@@ -51,12 +54,16 @@ use crate::settings_window::open_settings_window;
 const LUTRA_INJECTED_TAG: usize = 0x4C54_5241; // "LTRA"
 
 const WM_PORTABLE_ACTION: u32 = WM_APP + 10;
+const WM_PORTABLE_COMMIT: u32 = WM_APP + 11;
+const WM_PORTABLE_CLOSE_IME: u32 = WM_APP + 12;
 
 struct PortableState {
     engine: LutraEngine,
     ui: CandidateWindowHandle,
     char_pinyin: Arc<HashMap<char, String>>,
     on_action: UiActionCallback,
+    hook_thread_id: u32,
+    pending_commits: VecDeque<(isize, String)>,
     toggle_hotkey: ToggleHotkey,
     no_shift_cli_override: bool,
     solo_mod_pending: Option<u16>,
@@ -129,6 +136,8 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
             ui,
             char_pinyin,
             on_action,
+            hook_thread_id,
+            pending_commits: VecDeque::new(),
             toggle_hotkey,
             no_shift_cli_override,
             solo_mod_pending: None,
@@ -148,6 +157,15 @@ pub fn run_portable(ui: CandidateWindowHandle) -> Result<(), String> {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_PORTABLE_ACTION {
                 drain_ui_actions(&action_queue);
+                continue;
+            }
+            if msg.message == WM_PORTABLE_COMMIT {
+                drain_pending_commits();
+                continue;
+            }
+            if msg.message == WM_PORTABLE_CLOSE_IME {
+                let fg = HWND(msg.wParam.0 as *mut std::ffi::c_void);
+                close_underlying_ime(fg);
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -214,7 +232,8 @@ fn handle_ui_action(action: UiAction) {
                 st.ui.update_candidates(out.candidate_state);
                 if let Some(commit) = out.commit {
                     unsafe {
-                        send_unicode_text(&commit);
+                        let fg = GetForegroundWindow();
+                        deliver_committed_text(fg, &commit);
                     }
                 }
             }
@@ -282,6 +301,12 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 st.ui.hide();
             }
             st.engine.clear_context();
+            let _ = PostThreadMessageW(
+                st.hook_thread_id,
+                WM_PORTABLE_CLOSE_IME,
+                WPARAM(fg_raw as usize),
+                LPARAM(0),
+            );
         }
 
         // Handle configurable solo modifier tap (Shift / LeftShift / RightShift / Ctrl / LeftCtrl / RightCtrl):
@@ -346,8 +371,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         // underneath (e.g. WeType / Microsoft Pinyin) never intercepts them.
         if !st.engine.is_chinese_mode() {
             if let Some(ch) = ascii_char.filter(|c| c.is_ascii_graphic()) {
-                let mut utf8 = [0u8; 4];
-                send_unicode_text(ch.encode_utf8(&mut utf8));
+                enqueue_commit(st, fg, ch.to_string());
                 return true;
             }
             return false;
@@ -361,8 +385,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                 // Also keep uppercase English letters (Shift / Caps Lock) inside Lutra
                 // when not composing so the underlying IME cannot hijack them.
                 if let Some(ch) = ascii_char.filter(|c| c.is_ascii_alphabetic()) {
-                    let mut utf8 = [0u8; 4];
-                    send_unicode_text(ch.encode_utf8(&mut utf8));
+                    enqueue_commit(st, fg, ch.to_string());
                     return true;
                 }
             }
@@ -380,7 +403,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         st.ui.update_candidates(out.candidate_state);
 
         if let Some(commit) = out.commit {
-            send_unicode_text(&commit);
+            enqueue_commit(st, fg, commit);
         }
 
         true
@@ -398,8 +421,116 @@ unsafe fn trigger_mode_toggle(st: &mut PortableState) {
     st.ui.set_chinese_mode(st.engine.is_chinese_mode());
     st.ui.update_candidates(out.candidate_state);
     if let Some(commit) = out.commit {
-        send_unicode_text(&commit);
+        let fg = GetForegroundWindow();
+        enqueue_commit(st, fg, commit);
     }
+}
+
+/// Queue committed text for asynchronous injection right after `ll_keyboard_proc` returns `LRESULT(1)`.
+unsafe fn enqueue_commit(st: &mut PortableState, fg: HWND, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    st.pending_commits.push_back((fg.0 as isize, text));
+    let _ = PostThreadMessageW(st.hook_thread_id, WM_PORTABLE_COMMIT, WPARAM(0), LPARAM(0));
+}
+
+unsafe fn drain_pending_commits() {
+    loop {
+        let next = PORTABLE_STATE.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .and_then(|st| st.pending_commits.pop_front())
+        });
+        let Some((fg_raw, text)) = next else {
+            break;
+        };
+        let fg = if fg_raw != 0 {
+            HWND(fg_raw as *mut std::ffi::c_void)
+        } else {
+            GetForegroundWindow()
+        };
+        deliver_committed_text(fg, &text);
+    }
+}
+
+/// Resolve the focused child window (`hwndFocus`) of the foreground window's GUI thread.
+unsafe fn resolve_focus_hwnd(fg: HWND) -> HWND {
+    if fg.0.is_null() {
+        return fg;
+    }
+    let tid = GetWindowThreadProcessId(fg, None);
+    if tid != 0 {
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndFocus.0.is_null() {
+            return gti.hwndFocus;
+        }
+    }
+    fg
+}
+
+/// Best-effort close the foreground window's underlying Windows IME (e.g. Microsoft Pinyin /
+/// Sogou / WeType) so it stays in alphanumeric mode while Lutra portable is active.
+unsafe fn close_underlying_ime(fg: HWND) {
+    if fg.0.is_null() {
+        return;
+    }
+    let target = resolve_focus_hwnd(fg);
+    let ime_wnd = ImmGetDefaultIMEWnd(target);
+    if !ime_wnd.0.is_null() {
+        let _ = SendMessageTimeoutW(
+            ime_wnd,
+            WM_IME_CONTROL,
+            WPARAM(IMC_SETOPENSTATUS as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            20,
+            None,
+        );
+    }
+}
+
+/// Returns true for CJK/Fullwidth punctuation code points (`U+2014`, `U+3001..=U+3011`,
+/// `U+FF01..=U+FFE5`) that active Windows Chinese IMEs commonly intercept and swallow when
+/// delivered via `SendInput(KEYEVENTF_UNICODE)` (`VK_PACKET`).
+fn contains_ime_swallowed_punct(text: &str) -> bool {
+    text.chars().any(|ch| {
+        let cp = ch as u32;
+        cp == 0x2014 || (0x3001..=0x3011).contains(&cp) || (0xFF01..=0xFFE5).contains(&cp)
+    })
+}
+
+/// Deliver committed text into the active foreground window.
+///
+/// - For commits containing CJK/Fullwidth punctuation (`，`, `。`, `？`, `！`, `：`, `；`, `（）`,
+///   `【】`, `《》`, `、`, `——`, `￥`, `～`), post `WM_CHAR` directly to `hwndFocus` so the
+///   characters bypass `VK_PACKET` and any active underlying Chinese IME (which otherwise swallows
+///   fullwidth punctuation in normal dialogs & editors while letting them pass in URL bars).
+/// - Falls back to `SendInput(KEYEVENTF_UNICODE)` for Immersive Shell overlays, non-Unicode
+///   windows, or if `PostMessageW` is blocked (e.g. UIPI).
+unsafe fn deliver_committed_text(fg: HWND, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if contains_ime_swallowed_punct(text) && !fg.0.is_null() && !is_immersive_shell_overlay(fg) {
+        let target = resolve_focus_hwnd(fg);
+        if !target.0.is_null() && IsWindowUnicode(target).as_bool() {
+            let mut all_ok = true;
+            for unit in text.encode_utf16() {
+                if PostMessageW(target, WM_CHAR, WPARAM(unit as usize), LPARAM(1)).is_err() {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                return;
+            }
+        }
+    }
+    send_unicode_text(text);
 }
 
 fn matches_solo_modifier(hotkey: ToggleHotkey, vk: u16) -> bool {

@@ -15,6 +15,36 @@ use crate::dict::{DictError, Dictionary};
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
+/// Built-in dictionary templates embedded directly into binaries so users can
+/// export and follow them offline without hunting for repository files.
+pub const DICT_TEMPLATE_FILES: &[(&str, &str)] = &[
+    (
+        "lutra_dict_template.tsv",
+        include_str!("../../../examples/dict/lutra_dict_template.tsv"),
+    ),
+    (
+        "lutra_dict_template.txt",
+        include_str!("../../../examples/dict/lutra_dict_template.txt"),
+    ),
+    (
+        "lutra_dict_template.dict.yaml",
+        include_str!("../../../examples/dict/lutra_dict_template.dict.yaml"),
+    ),
+    (
+        "README.md",
+        include_str!("../../../examples/dict/README.md"),
+    ),
+];
+
+/// Write all embedded dictionary template files into `target_dir` and return the created directory.
+pub fn export_dict_templates(target_dir: &Path) -> Result<PathBuf, std::io::Error> {
+    fs::create_dir_all(target_dir)?;
+    for (name, content) in DICT_TEMPLATE_FILES {
+        fs::write(target_dir.join(name), content.as_bytes())?;
+    }
+    Ok(target_dir.to_path_buf())
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("i/o error: {0}")]
