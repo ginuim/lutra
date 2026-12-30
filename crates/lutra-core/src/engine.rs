@@ -91,6 +91,9 @@ pub struct LutraEngine {
     /// Last completed Chinese commit in the current unbroken typing flow, so adjacent
     /// manual selections (e.g. `chen`->`陈` immediately followed by `dong`->`董`) also learn.
     last_commit: Option<(String, String)>,
+    /// Smart quote pairing states for Chinese punctuation (`“`/`”` and `‘`/`’`).
+    open_double_quote: bool,
+    open_single_quote: bool,
 }
 
 impl LutraEngine {
@@ -198,6 +201,8 @@ impl LutraEngine {
             pending_phrase_pinyin: Vec::new(),
             pending_phrase_text: String::new(),
             last_commit: None,
+            open_double_quote: true,
+            open_single_quote: true,
         }
     }
 
@@ -210,6 +215,8 @@ impl LutraEngine {
         if !enabled {
             self.reset();
             self.last_commit = None;
+            self.open_double_quote = true;
+            self.open_single_quote = true;
         }
     }
 
@@ -233,6 +240,8 @@ impl LutraEngine {
     pub fn clear_context(&mut self) {
         self.user_dict.clear_context();
         self.last_commit = None;
+        self.open_double_quote = true;
+        self.open_single_quote = true;
     }
 
     /// Break consecutive commit phrase-pairing (call on non-Chinese navigation/punctuation keys).
@@ -317,10 +326,14 @@ impl LutraEngine {
             if ch.is_ascii_lowercase() && !modifiers.shift {
                 return true;
             }
-            if self.is_composing() {
-                if ch == '\'' || ('1'..='5').contains(&ch) || ch == '-' || ch == '=' {
-                    return true;
-                }
+            if self.is_composing()
+                && !modifiers.shift
+                && (ch == '\'' || ('1'..='5').contains(&ch) || ch == '-' || ch == '=')
+            {
+                return true;
+            }
+            if is_chinese_punct(ch) {
+                return true;
             }
         }
 
@@ -367,7 +380,7 @@ impl LutraEngine {
                 return self.outcome(true, None);
             }
 
-            if self.is_composing() && ('1'..='5').contains(&ch) {
+            if self.is_composing() && !modifiers.shift && ('1'..='5').contains(&ch) {
                 let col = (ch as usize) - ('1' as usize);
                 let row_start = if self.expanded {
                     (self.highlighted_in_page / PAGE_SIZE) * PAGE_SIZE
@@ -382,13 +395,31 @@ impl LutraEngine {
                 return self.outcome(true, None);
             }
 
-            if self.is_composing() && ch == '-' {
+            if self.is_composing() && !modifiers.shift && ch == '-' {
                 self.prev_page();
                 return self.outcome(true, None);
             }
-            if self.is_composing() && ch == '=' {
+            if self.is_composing() && !modifiers.shift && ch == '=' {
                 self.next_page();
                 return self.outcome(true, None);
+            }
+
+            // Convert ASCII punctuation to full-width Chinese punctuation in Chinese mode.
+            // If composing, commit the highlighted candidate first, then append the symbol.
+            if is_chinese_punct(ch) {
+                let mut combined = if self.is_composing() {
+                    self.select_in_page(self.highlighted_in_page)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if let Some(punct) =
+                    consume_chinese_punct(ch, &mut self.open_double_quote, &mut self.open_single_quote)
+                {
+                    combined.push_str(punct);
+                }
+                self.last_commit = None;
+                return self.outcome(true, Some(combined));
             }
         }
 
@@ -679,31 +710,30 @@ impl LutraEngine {
                 .map(|t| t.text.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let norm = (tokens.len().max(1)) as f32;
             let all_full = tokens.iter().all(|t| t.is_full_syllable);
 
             let exact_entries = self.dict.lookup_exact(tokens);
-            let top_dict_per_syl = exact_entries
+            let top_dict_log_prob = exact_entries
                 .first()
-                .map(|e| e.log_prob / norm)
-                .unwrap_or(-5.0);
+                .map(|e| e.log_prob)
+                .unwrap_or(-10.0);
 
             // 0) User-learned exact phrase recall (ensures custom phrases like "陈董"
             // that are absent from or deep in the base dictionary always surface!).
             for (word, _hits) in self.user_dict.lookup_exact(&full_key).into_iter().take(12) {
                 if seen.insert(word.clone()) {
                     let boost = self.user_dict.boost_score(&full_key, &word);
-                    let dict_per_syl = exact_entries
+                    let dict_log_prob = exact_entries
                         .iter()
                         .find(|e| e.word == word)
-                        .map(|e| e.log_prob / norm)
-                        .unwrap_or(top_dict_per_syl - 0.25);
+                        .map(|e| e.log_prob)
+                        .unwrap_or(top_dict_log_prob - 0.25);
                     pool.push(RankedCandidate {
                         text: word,
                         pinyin_key: full_key.clone(),
                         covers_all: true,
                         consumed_tokens: 0,
-                        base_score: dict_per_syl + boost + 1.5 + path_penalty,
+                        base_score: dict_log_prob + boost + 1.5 + path_penalty,
                         final_score: 0.0,
                     });
                 }
@@ -724,7 +754,7 @@ impl LutraEngine {
                             pinyin_key: entry.pinyin.clone(),
                             covers_all: true,
                             consumed_tokens: 0,
-                            base_score: (norm_log_prob / norm)
+                            base_score: norm_log_prob
                                 + domain_bonus
                                 + boost
                                 + 1.5
@@ -743,7 +773,7 @@ impl LutraEngine {
                         pinyin_key: entry.pinyin.clone(),
                         covers_all: true,
                         consumed_tokens: 0,
-                        base_score: (entry.log_prob / norm) + boost + 1.5 + path_penalty,
+                        base_score: entry.log_prob + boost + 1.5 + path_penalty,
                         final_score: 0.0,
                     });
                 }
@@ -787,7 +817,7 @@ impl LutraEngine {
                                 pinyin_key: entry.pinyin.clone(),
                                 covers_all: true,
                                 consumed_tokens: 0,
-                                base_score: (norm_log_prob / norm)
+                                base_score: norm_log_prob
                                     + domain_bonus
                                     + boost
                                     + 0.6
@@ -805,7 +835,7 @@ impl LutraEngine {
                             pinyin_key: entry.pinyin.clone(),
                             covers_all: true,
                             consumed_tokens: 0,
-                            base_score: (entry.log_prob / norm) + boost + 0.6 + path_penalty,
+                            base_score: entry.log_prob + boost + 0.6 + path_penalty,
                             final_score: 0.0,
                         });
                     }
@@ -823,7 +853,7 @@ impl LutraEngine {
                             pinyin_key: full_key.clone(),
                             covers_all: true,
                             consumed_tokens: 0,
-                            base_score: (lattice_score / norm) + boost + path_penalty,
+                            base_score: lattice_score + boost + path_penalty,
                             final_score: 0.0,
                         });
                     }
@@ -1070,6 +1100,77 @@ impl Default for LutraEngine {
 /// True when `word` contains at least one non-ASCII (CJK) character and no pure digits.
 fn is_cjk_word(word: &str) -> bool {
     !word.is_empty() && word.chars().any(|c| !c.is_ascii())
+}
+
+/// Returns true for ASCII punctuation characters that map to full-width Chinese punctuation.
+fn is_chinese_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        ',' | '.'
+            | '?'
+            | '!'
+            | ':'
+            | ';'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '<'
+            | '>'
+            | '\\'
+            | '^'
+            | '_'
+            | '$'
+            | '`'
+            | '~'
+            | '"'
+            | '\''
+    )
+}
+
+/// Converts an ASCII punctuation character to its full-width Chinese equivalent,
+/// advancing paired quote toggle states for `"` and `'`.
+fn consume_chinese_punct(
+    ch: char,
+    open_dq: &mut bool,
+    open_sq: &mut bool,
+) -> Option<&'static str> {
+    let out = match ch {
+        ',' => "，",
+        '.' => "。",
+        '?' => "？",
+        '!' => "！",
+        ':' => "：",
+        ';' => "；",
+        '(' => "（",
+        ')' => "）",
+        '[' => "【",
+        ']' => "】",
+        '{' => "｛",
+        '}' => "｝",
+        '<' => "《",
+        '>' => "》",
+        '\\' => "、",
+        '^' => "……",
+        '_' => "——",
+        '$' => "￥",
+        '`' => "·",
+        '~' => "～",
+        '"' => {
+            let q = if *open_dq { "“" } else { "”" };
+            *open_dq = !*open_dq;
+            q
+        }
+        '\'' => {
+            let q = if *open_sq { "‘" } else { "’" };
+            *open_sq = !*open_sq;
+            q
+        }
+        _ => return None,
+    };
+    Some(out)
 }
 
 /// Strip the leading `count` tokens (and any adjacent apostrophe separators) from `raw`.
@@ -1452,5 +1553,146 @@ mod tests {
         assert!(!pack_file.exists());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn converts_chinese_punctuation_and_preserves_english_mode() {
+        let mut engine = LutraEngine::new();
+        let mods = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ctrl: false,
+            alt: false,
+        };
+
+        // Idle Chinese mode converts ASCII punctuation to full-width symbols.
+        assert_eq!(engine.process_key(0, Some(','), mods).commit.as_deref(), Some("，"));
+        assert_eq!(engine.process_key(0, Some('.'), mods).commit.as_deref(), Some("。"));
+        assert_eq!(engine.process_key(0, Some('?'), shift).commit.as_deref(), Some("？"));
+        assert_eq!(engine.process_key(0, Some('!'), shift).commit.as_deref(), Some("！"));
+        assert_eq!(engine.process_key(0, Some(':'), shift).commit.as_deref(), Some("："));
+        assert_eq!(engine.process_key(0, Some(';'), mods).commit.as_deref(), Some("；"));
+        assert_eq!(engine.process_key(0, Some('('), shift).commit.as_deref(), Some("（"));
+        assert_eq!(engine.process_key(0, Some(')'), shift).commit.as_deref(), Some("）"));
+        assert_eq!(engine.process_key(0, Some('['), mods).commit.as_deref(), Some("【"));
+        assert_eq!(engine.process_key(0, Some(']'), mods).commit.as_deref(), Some("】"));
+        assert_eq!(engine.process_key(0, Some('<'), shift).commit.as_deref(), Some("《"));
+        assert_eq!(engine.process_key(0, Some('>'), shift).commit.as_deref(), Some("》"));
+        assert_eq!(engine.process_key(0, Some('\\'), mods).commit.as_deref(), Some("、"));
+        assert_eq!(engine.process_key(0, Some('^'), shift).commit.as_deref(), Some("……"));
+        assert_eq!(engine.process_key(0, Some('_'), shift).commit.as_deref(), Some("——"));
+        assert_eq!(engine.process_key(0, Some('$'), shift).commit.as_deref(), Some("￥"));
+        assert_eq!(engine.process_key(0, Some('`'), mods).commit.as_deref(), Some("·"));
+        assert_eq!(engine.process_key(0, Some('~'), shift).commit.as_deref(), Some("～"));
+
+        // Paired quotes alternate open/close and test_key stays pure.
+        assert!(engine.test_key(0, Some('"'), shift));
+        assert_eq!(engine.process_key(0, Some('"'), shift).commit.as_deref(), Some("“"));
+        assert_eq!(engine.process_key(0, Some('"'), shift).commit.as_deref(), Some("”"));
+        assert_eq!(engine.process_key(0, Some('\''), mods).commit.as_deref(), Some("‘"));
+        assert_eq!(engine.process_key(0, Some('\''), mods).commit.as_deref(), Some("’"));
+
+        // While composing, punctuation commits highlighted candidate + full-width symbol.
+        for ch in "nihao".chars() {
+            engine.process_key(0, Some(ch), mods);
+        }
+        let out = engine.process_key(0, Some(','), mods);
+        assert!(out.handled);
+        assert_eq!(out.commit.as_deref(), Some("你好，"));
+        assert!(!engine.is_composing());
+
+        // Shift + '-' ('_') while composing commits candidate + "——" instead of paginating.
+        for ch in "nihao".chars() {
+            engine.process_key(0, Some(ch), mods);
+        }
+        let dash_out = engine.process_key(vk::OEM_MINUS, Some('_'), shift);
+        assert_eq!(dash_out.commit.as_deref(), Some("你好——"));
+
+        // Apostrophe while composing remains syllable separator.
+        for ch in "xi'an".chars() {
+            let o = engine.process_key(0, Some(ch), mods);
+            assert!(o.handled);
+            assert!(o.commit.is_none());
+        }
+        assert!(engine.is_composing());
+        assert_eq!(engine.raw_input, "xi'an");
+        engine.reset();
+
+        // English mode leaves punctuation unhandled (half-width passthrough).
+        engine.set_chinese_mode(false);
+        assert!(!engine.test_key(0, Some(','), mods));
+        assert!(!engine.test_key(0, Some('.'), mods));
+        assert!(!engine.test_key(0, Some('"'), shift));
+    }
+
+    #[test]
+    fn single_syllable_outranks_split_two_char_word_and_beam_combo() {
+        let mut engine = LutraEngine::new();
+        engine.dictionary_mut().load_tsv_str(
+            "xian\t先\t1662684\n\
+             xian\t现\t1161139\n\
+             xi\t西\t500000\n\
+             an\t安\t400000\n\
+             xi an\t西安\t55003\n\
+             tao\t套\t478641\n\
+             ta\t他\t17596473\n\
+             o\t哦\t3563330\n",
+            1.0,
+        );
+        engine.dictionary_mut().finalize();
+
+        let xian = engine.query("xian");
+        assert_eq!(xian.first().map(|c| c.text.as_str()), Some("先"));
+        assert!(xian.iter().any(|c| c.text == "西安"));
+
+        let xi_an = engine.query("xi'an");
+        assert_eq!(xi_an.first().map(|c| c.text.as_str()), Some("西安"));
+
+        let tao = engine.query("tao");
+        assert_eq!(tao.first().map(|c| c.text.as_str()), Some("套"));
+    }
+
+    #[test]
+    fn example_dict_templates_import_cleanly() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dict");
+        let mut base = Dictionary::with_builtin();
+        base.load_tsv_str(
+            "tai\t泰\t100\nkang\t康\t100\nzhi\t之\t100\njia\t家\t100\n\
+             jian\t健\t100\nbao\t保\t100\ntong\t通\t100\nxing\t幸\t100\n\
+             fu\t福\t100\nyou\t有\t100\nyue\t约\t100\nchang\t长\t100\n\
+             shou\t寿\t100\nshi\t时\t100\ndai\t代\t100\nda\t大\t100\n\
+             xiao\t小\t100\nshui\t水\t100\nta\t獭\t100\nshu\t输\t100\n\
+             ru\t入\t100\nfa\t法\t100\nke\t客\t100\nhu\t户\t100\n\
+             jing\t经\t100\nli\t理\t100\nfeng\t风\t100\nkong\t控\t100\n\
+             ping\t评\t100\nshen\t审\t100\nhe\t合\t100\ngui\t规\t100\n\
+             cha\t查\t100\n",
+            1.0,
+        );
+        base.finalize();
+        let char_map = base.char_to_primary_pinyin();
+
+        let tsv = Dictionary::import_from_file_with_char_map(
+            &root.join("lutra_dict_template.tsv"),
+            &char_map,
+            5000.0,
+        )
+        .unwrap();
+        assert_eq!(tsv.entry_count(), 13);
+
+        let txt = Dictionary::import_from_file_with_char_map(
+            &root.join("lutra_dict_template.txt"),
+            &char_map,
+            5000.0,
+        )
+        .unwrap();
+        assert_eq!(txt.entry_count(), 9);
+
+        let yaml = Dictionary::import_from_file_with_char_map(
+            &root.join("lutra_dict_template.dict.yaml"),
+            &char_map,
+            5000.0,
+        )
+        .unwrap();
+        assert_eq!(yaml.entry_count(), 8);
     }
 }

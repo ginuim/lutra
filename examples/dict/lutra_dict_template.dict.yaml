@@ -1,0 +1,17 @@
+# Rime 兼容词库模板（可直接用于小水獭输入法 Lutra）
+# 格式：词语<TAB>拼音<TAB>权重（必须在 `...` 分隔行之后）
+# 文件编码：UTF-8
+---
+name: lutra_custom_example
+version: "1.0.0"
+sort: by_weight
+...
+# 示例词条（支持直接复用 Rime / 小狼毫 / 鼠须管 的 .dict.yaml 词库）
+泰康之家	tai kang zhi jia	30000
+健保通	jian bao tong	15000
+幸福有约	xing fu you yue	15000
+长寿时代	chang shou shi dai	12000
+大健康	da jian kang	12000
+银行	yin hang	18000
+绿色金融	lv se jin rong	10000
+小水獭	xiao shui ta	15000

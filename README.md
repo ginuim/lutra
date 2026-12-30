@@ -58,6 +58,16 @@ cargo run --release -p lutra-dict-builder -- \
 
 `lutra-cli` 和 `lutra-daemon` 启动时会自动加载同级目录或 `data/lutra.ltrd`（也可通过 `--dict` 或 `LUTRA_DICT_PATH` 指定）。
 
+### 自定义词库模板（可下载使用）
+
+仓库提供了 3 种可直接下载修改的词库模板（详见 [`examples/dict/README.md`](examples/dict/README.md)）：
+
+- [`examples/dict/lutra_dict_template.tsv`](examples/dict/lutra_dict_template.tsv) — **推荐**，`拼音<TAB>词语<TAB>词频`，支持精确控制多音字与权重
+- [`examples/dict/lutra_dict_template.txt`](examples/dict/lutra_dict_template.txt) — 每行一个纯中文词（可选 `<TAB>词频`），导入时自动注音
+- [`examples/dict/lutra_dict_template.dict.yaml`](examples/dict/lutra_dict_template.dict.yaml) — Rime 兼容格式（`词语<TAB>拼音<TAB>权重`）
+
+在「设置（词库 / 快捷键）… → 导入词库…」中选择上述文件即可自动编译、启用并热加载。
+
 ## 快速体验（M1 离线引擎与延迟压测）
 
 在 macOS / Linux / Windows 均可直接运行：

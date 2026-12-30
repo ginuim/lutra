@@ -1796,11 +1796,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case 126: vk = 0x26 // Up
         case 124: vk = 0x27 // Right
         case 125: vk = 0x28 // Down
-        case 27: vk = 0xBD; ascii = UInt8(ascii: "-") // Minus
-        case 24: vk = 0xBB; ascii = UInt8(ascii: "=") // Equal
+        case 27:
+            vk = 0xBD
+            ascii = event.characters?.first?.asciiValue ?? UInt8(ascii: "-") // Minus / Underscore
+        case 24:
+            vk = 0xBB
+            ascii = event.characters?.first?.asciiValue ?? UInt8(ascii: "=") // Equal / Plus
         default:
             vk = 0
-            if let ch = event.charactersIgnoringModifiers?.first, let val = ch.asciiValue {
+            if let ch = event.characters?.first, let val = ch.asciiValue {
+                ascii = val
+            } else if let ch = event.charactersIgnoringModifiers?.first, let val = ch.asciiValue {
                 ascii = val
             } else {
                 return insertPrintableASCII(event)
